@@ -285,15 +285,6 @@ export function singleBranchRange(
   };
 }
 
-/** 瓦数 → 投料速率（个/分钟） */ export function wattToPerMinute(
-  fuel: Fuel,
-  watt: number,
-): number {
-  const perItemWh = (fuel.power * fuel.burnTime) / 60; // 每个电池折算的 W·分
-  if (!(perItemWh > 0)) return 0;
-  return watt / perItemWh;
-}
-
 /** 投料速率（个/分钟）→ 瓦数 */
 export function perMinuteToWatt(fuel: Fuel, perMinute: number): number {
   return (fuel.power * fuel.burnTime * perMinute) / 60;

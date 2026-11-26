@@ -9,7 +9,6 @@ import { deviceCostOfDenominator } from "./oscBudget";
 
 /** 游戏物品准入口限速档位（个/分钟） */
 export const GAME_LIMIT_STEPS = [0, 6, 12, 18, 24, 30] as const;
-export type GameLimitStep = (typeof GAME_LIMIT_STEPS)[number];
 
 /**
  * 限速器比例系数 k ∈ {1,2,3,4,5}：
@@ -18,7 +17,6 @@ export type GameLimitStep = (typeof GAME_LIMIT_STEPS)[number];
  *   例：k=1 → 6/min → 1/5（不是 1/6）
  */
 export const LIMITER_K_VALUES = [1, 2, 3, 4, 5] as const;
-export type LimiterK = (typeof LIMITER_K_VALUES)[number];
 
 export interface EffectiveInput {
   /** 个/s */

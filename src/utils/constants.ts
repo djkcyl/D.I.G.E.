@@ -281,12 +281,6 @@ export const CONSTANTS = {
   BATTERY_CAPACITY: GAME_CONFIG.grid.batteryCapacity, // 蓄电池容量 (J)
 } as const;
 
-// 计算满带发电功率
-// 满带时，发电机持续工作，输出功率 = 燃料发电功率
-export function getFullBeltPower(fuel: Fuel): number {
-  return fuel.power;
-}
-
 // 计算分流后的平均发电功率
 // 分流后输入间隔 = 基础间隔 * 分母
 // 如果输入间隔 <= 燃烧时间，发电机满载
@@ -301,17 +295,6 @@ export function getOscillatingPower(
     return fuel.power;
   }
   return (fuel.power * fuel.burnTime) / inputInterval;
-}
-
-// 计算满带需要几个发电机来消耗一条传送带
-// 每个发电机消耗速率 = 1/燃烧时间
-// 传送带供应速率 = BELT_SPEED
-// 发电机数量 = 传送带速率 / 消耗速率 = BELT_SPEED * 燃烧时间
-export function getGeneratorsPerBelt(
-  fuel: Fuel,
-  inputSpeed: number = CONSTANTS.BELT_SPEED,
-): number {
-  return inputSpeed * fuel.burnTime;
 }
 
 // 格式化时间为 HH:MM:SS

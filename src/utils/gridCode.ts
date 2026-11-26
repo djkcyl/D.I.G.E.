@@ -20,12 +20,6 @@ export const REGION_TO_CODE = {
   free: "F",
 } as const;
 
-export const CODE_TO_REGION: Record<string, "valley" | "wuling" | "free"> = {
-  V: "valley",
-  W: "wuling",
-  F: "free",
-};
-
 /** 燃料短码（主/副；副可为 NO） */
 export const FUEL_TO_CODE: Record<string, string> = {
   ore: "OR",
@@ -40,10 +34,6 @@ export const FUEL_TO_CODE: Record<string, string> = {
   none: "NO",
 };
 
-export const CODE_TO_FUEL: Record<string, string> = Object.fromEntries(
-  Object.entries(FUEL_TO_CODE).map(([id, code]) => [code, id]),
-);
-
 /** 多燃料模式 1 字母 */
 export const MODE_TO_CODE = {
   auto: "A",
@@ -53,21 +43,8 @@ export const MODE_TO_CODE = {
   secondaryOnly: "S",
 } as const;
 
-export const CODE_TO_MODE: Record<
-  string,
-  "auto" | "legacy" | "mixed" | "primaryOnly" | "secondaryOnly"
-> = {
-  A: "auto",
-  L: "legacy",
-  M: "mixed",
-  P: "primaryOnly",
-  S: "secondaryOnly",
-};
-
 const GRID_CODE_RE =
   /^DIGE([VWF])(\d{1,5})([A-Z]{2})([A-Z]{2})([ALMPS])([A-Za-z]+)$/;
-
-export type ImportKind = "grid" | "url" | "token";
 
 export interface GridCodeParseResult {
   kind: "grid";

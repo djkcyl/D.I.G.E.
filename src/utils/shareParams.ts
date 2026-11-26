@@ -1,5 +1,4 @@
 import { GAME_CONFIG } from "../config/game";
-import { SITE_CONFIG } from "../config/site";
 import {
   DEFAULT_INPUT_SOURCE_ID,
   FUEL_OPTIONS,
@@ -833,28 +832,6 @@ export function decodeShareParams(value: unknown): ShareParams | null {
   return decoded;
 }
 
-/** Official public site of this fork; used when running in Capacitor / localhost shells. */
-export const CANONICAL_WEB_ORIGIN = SITE_CONFIG.canonicalOrigin;
-
-/**
- * Base origin for shareable HTTPS links.
- * Native WebView (localhost / capacitor://) must not produce unusable URLs.
- */
-export function getShareBaseUrl(): string {
-  if (typeof window === "undefined") return CANONICAL_WEB_ORIGIN;
-  const { protocol, origin, hostname } = window.location;
-  if (
-    protocol === "capacitor:" ||
-    protocol === "ionic:" ||
-    hostname === "localhost" ||
-    hostname === "127.0.0.1" ||
-    hostname.endsWith(".localhost")
-  ) {
-    return CANONICAL_WEB_ORIGIN;
-  }
-  return origin;
-}
-
 export function getShareParamsFromUrl(): ShareParams | null {
   if (typeof window === "undefined") return null;
 
@@ -864,20 +841,11 @@ export function getShareParamsFromUrl(): ShareParams | null {
 }
 
 export function buildShareUrl(params: ShareParams): string | null {
+  if (typeof window === "undefined") return null;
   const token = encodeShareParams(params);
   if (!token) return null;
-  const base = getShareBaseUrl();
-  const url = new URL(base.endsWith("/") ? base : `${base}/`);
+  const url = new URL(window.location.href);
   url.searchParams.set(SHARE_PARAM_KEY, token);
-  // Preserve non-share query keys (e.g. lang) when on real web origin
-  if (typeof window !== "undefined") {
-    const current = new URLSearchParams(window.location.search);
-    current.forEach((value, key) => {
-      if (key !== SHARE_PARAM_KEY && !url.searchParams.has(key)) {
-        url.searchParams.set(key, value);
-      }
-    });
-  }
   return url.toString();
 }
 

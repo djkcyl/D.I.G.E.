@@ -8,7 +8,6 @@ import RangeField from "../../ui/RangeField";
 export interface AdvancedSettingsFieldProps {
   params: CalcParams;
   onChange: (key: keyof CalcParams | string, value: unknown) => void;
-  onCalculate?: () => void;
 }
 /**
  * 高级时序：分支相位差。

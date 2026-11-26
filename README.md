@@ -1,25 +1,32 @@
 # D.I.G.E.
 
-D.I.G.E.（Dijiang Integrated Generator Efficiency）是《明日方舟：终末地》热能池发电方案计算器：给定目标功率，自动算出「几台满速 + 几路震荡分流 + 取货口/分流器怎么配」的最优组合，并逐秒仿真校验电池不被抽干。
+D.I.G.E.（Dijiang Integrated Generator Efficiency）是一个面向《明日方舟：终末地》热能池系统的发电方案计算器，用于在目标功率、最小蓄电量与功率浪费约束下，自动求解可行且高效的发电配置。
 
 - 在线地址：https://dige.aunly.cn
+- 项目仓库：https://github.com/djkcyl/D.I.G.E.
 
-## 视频教程（有版本差）
+## 核心功能
 
-入门可先看 B 站教程：https://www.bilibili.com/video/BV1mjZwBaEXi
+- 自动求解：自动常驻与纯震荡双轨搜索，结果按分支数和功率浪费呈现在 3×3 决策矩阵中。
+- 多维排序：按功率浪费、分流器数、分支数、副燃料消耗与功率方差排序。
+- 自定义热能池：支持多燃料常驻配置和自定义震荡池。
+- 周期仿真：逐秒模拟供电与电池变化，校验最小蓄电量约束。
+- 方案可视化：
+  - 周期图表（发电功率 / 电池百分比 / 分支燃烧状态）
+  - 分流流程图（2 分 / 3 分链路与存储箱回收提示）
+- 燃料消耗统计：展示基础发电与震荡发电的分项耗材（分钟/小时/天）。
+- 分享能力：支持 URL 和电网码导入、本地多存档。
+- 多输入来源：支持仓库与封装机输入速率模型。
+- 多语言：`zh` / `en` / `ja` / `ko` / `ru` / `fr` / `de` / `id`。
+- PWA：支持安装与自动更新（`vite-plugin-pwa`）。
 
-**注意：视频录制于 v1.10 时期，没有演示后续新增的功能**——宽窗自动求解（不用再手调浪费/蓄电底线）、3×3 电网九宫格、电网码与多存档、双主题、地区规则、自定义热能池，以及游戏 1.7 的高容武陵电池。按视频逐步操作时遇到界面差异属正常现象，以本 README 与界面文案为准。
+## 技术栈
 
-## 燃料数据（游戏 1.7）
-
-| 燃料 | 功率 | 燃烧时长 | 备注 |
-| --- | --- | --- | --- |
-| 源矿 | 50W | 8s | 通用 |
-| 低容 / 中容 / 高容谷地电池 | 220W / 420W / 1100W | 40s | 四号谷地 |
-| 低容 / 中容 / **高容**武陵电池 | 1600W / 3200W / **6400W** | 40s | 武陵；谷地内不可用准入口限速 |
-| 自定义燃料 | 自填 | 自填 | 主/副燃料均可覆盖 |
-
-一条满速传送带 0.5 个/s、燃烧 40s 的电池对应 20 台热能池满载，所以高功率燃料的分流档位会很粗——这是燃料粒度决定的，不是算法缺陷。
+- React 19
+- Vite 7
+- Tailwind CSS v4
+- Chart.js + react-chartjs-2
+- pnpm
 
 ## 快速开始
 
@@ -28,102 +35,101 @@ pnpm install
 pnpm dev
 ```
 
-- 本机 `pnpm dev`：`http://localhost:3000`（5173 常被 Windows 保留，故改用 3000）
-- Docker 开发（热重载）：`docker compose -f docker-compose.dev.yml up --build`，宿主 3000 → 容器 5173
-- 生产镜像：`docker compose up --build -d`，`http://localhost:8080`
-
-> 注意：`http://127.0.0.1:3000` 可能被本机其他服务占用，请用 `http://localhost:3000`。
+默认开发地址：`http://localhost:5173`
 
 ## 常用命令
 
 ```bash
-pnpm dev            # 开发
-pnpm build          # 构建（产物 dist/）
-pnpm preview        # 预览构建产物
-pnpm typecheck      # TS 类型检查
-pnpm lint           # Biome 检查（历史双引号风格会报错，见「已知问题」）
-pnpm i18n           # 检查 8 语言同步状态
-pnpm i18n translate add <key> --zh .. --en .. --ja .. --ko .. --ru .. --fr .. --de .. --id ..
-pnpm i18n changelog append <version> --zh .. --en .. --ja .. --ko .. --ru .. --fr .. --de .. --id ..
+# 开发
+pnpm dev
+
+# 构建
+pnpm build
+
+# 预览构建产物
+pnpm preview
+
+# 检查 i18n 同步状态
+pnpm run i18n
+
+# 批量新增/更新翻译 key（必须一次提供 8 语言）
+pnpm run i18n translate add <key> --zh "..." --en "..." --ja "..." --ko "..." --ru "..." --fr "..." --de "..." --id "..."
+
+# 删除翻译 key
+pnpm run i18n translate delete <key1> [<key2> ...]
+
+# 清理未使用翻译 key
+pnpm run i18n prune --write
 ```
 
-## 自测
+## 参数与计算说明
 
-```bash
-pnpm exec tsx scripts/selftest-grid-code.mjs        # 电网码往返 + 燃料编码下标稳定性
-pnpm exec tsx scripts/selftest-region-limiter.mjs   # 地区 × 燃料限速矩阵
-pnpm exec tsx scripts/selftest-i18n-grid-keys.mjs   # 电网码相关 i18n key 完整性
-pnpm exec tsx scripts/selftest-matrix-7665.mjs      # 7665W 九宫格回归
-```
+主要输入参数：
 
-`selftest-grid-code` 里有一条硬断言：**燃料在分享码里的下标顺序不允许重排**，新燃料只能追加到 `FUELS` 末尾（UI 顺序走 `FUEL_DISPLAY_ORDER`）。四个脚本都在 CI 里跑，命名统一为 `selftest-*.mjs`，不要再加 `_` 前缀。
+- `targetPower`：目标发电功率（w）
+- `primaryFuelId`：主燃料
+- `secondaryFuelId`：副燃料（可选）
+- `inputSourceId`：输入来源（`warehouse` / `packer`）
+- `factoryRegion`：建设地区与准入口限速规则
+- `manualBaseLines` / `oscPools`：自定义常驻与震荡池
+
+求解器内部使用 1200W 浪费窗、5% 蓄电底线与最多 4 路震荡分支。分享码已有字段的位宽和顺序必须保留，新增字段与燃料追加在末尾。
+
+系统常量（当前实现）：
+
+- 基础发电：`200w`
+- 电池容量：`100000J`
+- 仓库输入速率：`0.5 item/s`（间隔 2s）
+- 封装机输入速率：`0.1 item/s`（间隔 10s）
+
+求解流程概述：
+
+1. 先计算基础发电（主燃料满带发电机）。
+2. 对震荡分支枚举合法分母（由 2 和 3 的幂乘积构成）。
+3. 对候选方案进行周期仿真，逐秒更新电池并检查约束。
+4. 将候选方案排序并填入决策矩阵。
+
+> 注意：分流回收线路必须接入存储箱（存储模式或不通电），不能直接并回传送带。
 
 ## 项目结构
 
 ```text
 src/
-  components/            # UI：layout（顶栏/侧栏）、solution（九宫格/图表/蓝图）、modals、ui 基件
-  i18n/                  # 8 语言 key + 公告/更新日志 changelog
-  types/                 # CalcParams / SolutionResult / 决策矩阵类型
-  utils/
-    FactoryDesigner.ts   # 求解内核（base 分层 + 震荡枚举 + 仿真 + 双轨）
-    constants.ts         # 燃料表、常量、显示顺序
-    shareParams.ts       # 分享码位域编解码（bit 槽向后兼容）
-    gridCode.ts          # DIGE 电网码 B
-    profileStorage.ts    # 本地多槽位存档
-    inputRate.ts         # 准入口限速枚举
-    regionLimiter.ts     # 地区 × 燃料规则
-    decisionMatrix.ts    # 3×3 分桶与 Pareto 排序
-    endfieldBlueprint/   # 蓝图 PNG 导出
+  components/        # UI 组件（侧边栏、图表、流程图、公告等）
+  i18n/              # 多语言资源与 I18nProvider
+  utils/             # 求解器、常量、分享参数编码
+  App.jsx            # 应用主流程
+  main.jsx           # 入口（Sentry / Clarity 初始化）
 scripts/
-  i18n.ts                # 统一 i18n CLI（translate / prune / changelog）
-docs/                    # 架构、电网码、容器与 APK 说明
+  i18n.ts            # 统一 i18n CLI（translate + prune）
 ```
 
-求解主链路：
+## 环境变量（可选）
 
-```text
-侧栏参数 → App → factoryDesigner.worker
-  → FactoryDesigner.solve()   （Track A 自动常驻 / Track B 纯震荡，签名去重）
-  → buildSudokuDecisionMatrix()  （Pareto → 3×3 格）
-  → 九宫格 + 方案详情 + 蓝图
-```
+运行时（前端）：
 
-## 已知问题
+- `VITE_SENTRY_DSN`：启用 Sentry 前端错误上报与回放。
+- `VITE_CLARITY_ID`：启用 Microsoft Clarity。
 
-- `pnpm lint` 全仓有历史报错：Biome 配置要求单引号，而 1.11 之前的代码统一双引号。属于风格债务，不影响构建；改动建议只对自己碰过的文件保持现状风格，不做全仓 `--write`。
-- 求解结果对「目标功率刚好卡在两台高功率机之间」的情况只能给硬顶解（例：单用高容武陵电池、目标 7300W 时只有 2×6400+200=13000W）。想精细就配低一档副燃料。
+构建时（source map 上传）：
 
-## 多语言规范
+- `SENTRY_AUTH_TOKEN`
+- `SENTRY_ORG`
+- `SENTRY_PROJECT`
 
-`zh` 是唯一 source of truth，任何新增/修改 key 必须一次补齐 8 种语言并用 CLI 写入，禁止手改 locale JSON。更新日志只往**当前大版本**小节追加，不新开小节。
+当上述构建变量齐全时，Vite 构建阶段会自动启用 Sentry 插件上传发布信息，并在上传后删除 dist 下的 .map 文件以减小部署体积。
 
-## 部署（Cloudflare Pages）
+## 贡献者
 
-| 项 | 值 |
-| --- | --- |
-| Framework preset | Vite |
-| Build command | `pnpm build` |
-| Output directory | `dist` |
-| Node / pnpm | `NODE_VERSION=22`、`PNPM_VERSION=9.13.0` |
+- [djkcyl](https://github.com/djkcyl) - 项目作者
+- [Well404](https://github.com/Well2333) - 核心算法、蓝图 SVG 图标等贡献
 
-`public/_redirects`（SPA 回退）与 `public/_headers`（缓存策略）随构建进 `dist/`。
+## 贡献说明
 
-## 贡献
-
-欢迎提 Issue / PR，但请守住三条：
-
-1. **先开 issue 说清场景**，尤其是求解内核改动（涉及分享码兼容与分桶口径）。
-2. **新燃料只能追加**到 `FUELS` 末尾，UI 顺序改 `FUEL_DISPLAY_ORDER`。
-3. 涉及文案必须 8 语言齐全；提交信息用 `feat|fix|chore(scope): 英文祈使句`。
-
-## 致谢
-
-- [djkcyl](https://github.com/djkcyl)：原项目作者，求解器与整体产品设计的起点。
-- [Well2333](https://github.com/Well2333)：核心算法、蓝图 SVG 图标。
-- [Starficz](https://github.com/Starficz)、[gander03](https://github.com/gander03) 等：上游 issue #2 里关于回灌分流与能量泄漏的公开推导，是本领域最有价值的一份资料。
-- 所有在 issue 区留下使用场景的玩家。
+- 组件使用 `.jsx` + Hooks。
+- 样式使用 Tailwind 工具类。
+- 涉及 i18n key 变更时，必须使用 `scripts/i18n.ts`，禁止手改 locale JSON。
 
 ## License
 
-MIT，与上游一致。
+MIT
