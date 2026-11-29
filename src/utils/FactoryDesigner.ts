@@ -20,16 +20,24 @@ import {
   generateValidDenominators,
   INPUT_SOURCES,
   PARAM_LIMITS,
+  POOL_INPUT_BUFFER,
   resolveFuel,
 } from "./constants";
 import { buildSudokuDecisionMatrix } from "./decisionMatrix";
 import {
   type BranchLimiterPlan,
+  branchArrivalTimes,
+  branchGatePeriodSlots,
   buildBranchLimiterOptions,
   getBeltThroughput,
   getEffectiveInput,
+  splitPathOfDenominator,
 } from "./inputRate";
-import { DEFAULT_DEVICE_LIMIT, poolPowerForRate } from "./oscBudget";
+import {
+  DEFAULT_DEVICE_LIMIT,
+  normalizeDeviceLimit,
+  poolPowerForRate,
+} from "./oscBudget";
 import {
   isFuelLimiterSupported,
   normalizeFactoryRegion,
@@ -510,6 +518,8 @@ function normalizePhaseOffsetCells(value: unknown): number {
 }
 
 interface SimulationBranch {
+  requiresLimiter?: boolean;
+  limiterSpeed?: number | null;
   denominator: number;
   phaseOffsetCells?: number;
   branchInterval?: number;
@@ -546,7 +556,11 @@ interface SimulateCycleSuccess {
 
 interface SimulateCycleFailure {
   success: false;
-  reason: "period_too_long" | "battery_depleted_preheat" | "battery_below_min";
+  reason:
+    | "period_too_long"
+    | "battery_depleted_preheat"
+    | "battery_below_min"
+    | "pool_buffer_overflow";
   minBattery?: number;
 }
 
@@ -600,7 +614,10 @@ class PowerCycleSimulator {
     return result;
   }
 
-  _getCyclePeriodFromIntervals(intervals: number[]): number {
+  _getCyclePeriodFromIntervals(
+    intervals: number[],
+    maxPeriod: number = MAX_SIMULATION_DURATION,
+  ): number {
     if (intervals.length === 0) {
       return this.inputInterval;
     }
@@ -618,7 +635,7 @@ class PowerCycleSimulator {
     for (const interval of intervals) {
       if (!Number.isFinite(interval) || interval <= 0) return Infinity;
       period = this._lcm(period, Math.round(interval * scale));
-      if (period / scale > MAX_SIMULATION_DURATION) return Infinity;
+      if (period / scale > maxPeriod) return Infinity;
     }
     return period / scale;
   }
@@ -686,12 +703,22 @@ class PowerCycleSimulator {
         poolPowerLog: [this.poolBasePower, this.poolBasePower],
       };
     }
-    const period = this._getCyclePeriodFromIntervals(intervals);
-    if (
-      !Number.isFinite(period) ||
-      period <= 0 ||
-      period > MAX_SIMULATION_DURATION
-    ) {
+    const limiterPaths = branches.map((b) =>
+      b.requiresLimiter && b.limiterSpeed
+        ? splitPathOfDenominator(b.localDenominator ?? 0)
+        : null,
+    );
+    const periods = branches.map((b, i) => {
+      const path = limiterPaths[i];
+      return path
+        ? branchGatePeriodSlots((b.limiterSpeed ?? 0) / 6, path) *
+            CONSTANTS.BELT_INTERVAL
+        : intervals[i];
+    });
+    const maxPeriod =
+      this.poolBranches.length > 0 ? 7200 : MAX_SIMULATION_DURATION;
+    const period = this._getCyclePeriodFromIntervals(periods, maxPeriod);
+    if (!Number.isFinite(period) || period <= 0 || period > maxPeriod) {
       return { success: false, reason: "period_too_long" };
     }
     const phases = branches.map(
@@ -703,7 +730,12 @@ class PowerCycleSimulator {
       Math.max(...phases) + period,
     );
     const duration = warmup + period;
-    if (duration > MAX_TIMELINE_SAMPLES)
+    if (
+      duration >
+      (this.poolBranches.length > 0
+        ? 3 * maxPeriod + 600
+        : MAX_TIMELINE_SAMPLES)
+    )
       return { success: false, reason: "period_too_long" };
 
     // Integrate at every burn boundary so fractional intervals preserve energy
@@ -715,9 +747,37 @@ class PowerCycleSimulator {
       sample?: number;
     }> = [{ time: 0 }, { time: warmup }, { time: duration }];
     for (let i = 0; i < branches.length; i += 1) {
-      for (let t = phases[i]; t <= duration; t += intervals[i]) {
-        events.push({ time: Math.round(t * 1e9) / 1e9, branch: i, state: 1 });
-        const end = t + branchFuels[i].burnTime;
+      const branch = branches[i];
+      const path = limiterPaths[i];
+      const arrivals = path
+        ? branchArrivalTimes(
+            (branch.limiterSpeed ?? 0) / 6,
+            path,
+            0,
+            duration - phases[i] + 1e-7,
+          ).map((t) => t + phases[i])
+        : Array.from(
+            { length: Math.floor((duration - phases[i]) / intervals[i]) + 1 },
+            (_, j) => phases[i] + j * intervals[i],
+          );
+      let lastEnd = 0;
+      let started = 0;
+      const starts: number[] = [];
+      for (const arrival of arrivals) {
+        const begin = Math.max(arrival, lastEnd);
+        const end = begin + branchFuels[i].burnTime;
+        starts.push(begin);
+        while (started < starts.length && starts[started] <= arrival + 1e-8)
+          started += 1;
+        if (starts.length - started > POOL_INPUT_BUFFER)
+          return { success: false, reason: "pool_buffer_overflow" };
+        lastEnd = end;
+        if (begin <= duration)
+          events.push({
+            time: Math.round(begin * 1e9) / 1e9,
+            branch: i,
+            state: 1,
+          });
         if (end <= duration)
           events.push({
             time: Math.round(end * 1e9) / 1e9,
@@ -726,7 +786,7 @@ class PowerCycleSimulator {
           });
       }
     }
-    const sampleCount = Math.ceil(period);
+    const sampleCount = Math.min(1200, Math.ceil(period));
     for (let i = 0; i <= sampleCount; i += 1) {
       events.push({
         time: Math.round((warmup + (period * i) / sampleCount) * 1e9) / 1e9,
@@ -883,7 +943,10 @@ export class FactoryDesigner {
     this.targetPower = params.targetPower;
     // v1.11.1: internal wide-window search; ignore tight UI/share values.
     this.minBatteryPercent = MIN_BATTERY_CUTOFF;
-    this.maxWaste = SEARCH_MAX_WASTE;
+    const requestedWaste = Number(params.maxWaste);
+    this.maxWaste = Number.isFinite(requestedWaste)
+      ? Math.max(SEARCH_MAX_WASTE, requestedWaste)
+      : SEARCH_MAX_WASTE;
     const resolvedPrimary = resolveFuel(
       params.primaryFuelId,
       params.fuelOverrides,
@@ -963,10 +1026,7 @@ export class FactoryDesigner {
       const perMin = Number(poolCfg.maxPerMin) || 0;
       if (!(perMin > 0)) continue;
       const rated = poolPowerForRate(poolFuel, perMin, {
-        deviceLimit: Math.max(
-          0,
-          Number(poolCfg.deviceLimit ?? DEFAULT_DEVICE_LIMIT),
-        ),
+        deviceLimit: normalizeDeviceLimit(poolCfg.deviceLimit),
       });
       this.poolsFeasible &&= rated.feasible;
       this.poolPower += rated.watt;
@@ -1941,9 +2001,8 @@ export class FactoryDesigner {
     ].join("|");
   }
 
-  solve(): SudokuDecisionMatrix {
-    if (!this.poolsFeasible)
-      return buildSudokuDecisionMatrix([], this.secondaryFuel?.id);
+  solveCandidates(): SolutionResult[] {
+    if (!this.poolsFeasible) return [];
     const savedAuto = this.autoPlanBasePools;
     this.autoPlanBasePools = true;
     const trackA = savedAuto === false ? [] : this.runOscillationPipelines();
@@ -1960,6 +2019,25 @@ export class FactoryDesigner {
       merged.push(sol);
     }
 
-    return buildSudokuDecisionMatrix(merged, this.secondaryFuel?.id);
+    for (const sol of merged) {
+      sol.poolSimulated = true;
+      sol.logSecondsPerPoint =
+        sol.period > 0 ? sol.period / (sol.powerLog.length - 1) : 1;
+      if (this.poolBasePower >= this.simulator.targetPower + this.maxWaste) {
+        sol.poolOverSupply = {
+          peakW: sol.avgPower,
+          targetW: this.simulator.targetPower,
+          overPercent: (100 * sol.waste) / this.simulator.targetPower,
+        };
+      }
+    }
+    return merged;
+  }
+
+  solve(): SudokuDecisionMatrix {
+    return buildSudokuDecisionMatrix(
+      this.solveCandidates(),
+      this.secondaryFuel?.id,
+    );
   }
 }

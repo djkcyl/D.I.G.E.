@@ -21,12 +21,16 @@ import type { CalcParams, SolutionResult } from "./types/calc";
 import type { DecisionMatrixGrid, MatrixSelection } from "./types/matrix";
 import type { ProfileModalMode, ProfilesStorageState } from "./types/profile";
 import { DEFAULT_PARAMS } from "./utils/defaultParams";
-import type { WorkerResponse } from "./utils/factoryDesigner.worker";
+import type {
+  PoolAdjustSummary,
+  WorkerResponse,
+} from "./utils/factoryDesigner.worker";
 import {
   type DiagnosisResult,
   diagnoseNoSolution,
 } from "./utils/failureDiagnose";
 import { buildGridCode } from "./utils/gridCode";
+import { findAdjustTargetPool } from "./utils/poolAdjustChain";
 import {
   createProfileId,
   getActiveProfile,
@@ -38,6 +42,13 @@ import {
   getShareParamsFromUrl,
   type ShareParams,
 } from "./utils/shareParams";
+import {
+  isSolveCancelledError,
+  isSolveTimeoutError,
+  runWithSolveTimeout,
+  SOLVE_TIMEOUT_MS,
+  type SolveRun,
+} from "./utils/solveTimeout";
 
 const getRandomTargetPower = () => Math.floor(Math.random() * 4500) + 500;
 const PRIVACY_FOOTER_DISMISSED_KEY = "dige-privacy-footer-dismissed";
@@ -124,6 +135,9 @@ function AppContent({
   const [lastDiagnosis, setLastDiagnosis] = useState<DiagnosisResult | null>(
     null,
   );
+  /** 无解时 worker 回传的调整链摘要，诊断弹窗列「已尝试」用 */
+  const [lastPoolAdjust, setLastPoolAdjust] =
+    useState<PoolAdjustSummary | null>(null);
   const [showPrivacyFooter, setShowPrivacyFooter] = useState(() => {
     if (typeof window === "undefined") return true;
     return localStorage.getItem(PRIVACY_FOOTER_DISMISSED_KEY) !== "1";
@@ -135,6 +149,8 @@ function AppContent({
   const lastCalcParamsRef = useRef<CalcParams | null>(null);
   const hasAutoCalculatedRef = useRef(false);
   const workerRef = useRef<Worker | null>(null);
+  /** 第 8 步：当前这一轮求解；新一轮开始时 cancel 掉，保证被 terminate 的旧 promise 一定 settle */
+  const solveRunRef = useRef<SolveRun<unknown> | null>(null);
   const skipNextAutosaveRef = useRef(true);
 
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -157,6 +173,32 @@ function AppContent({
     [],
   );
 
+  /** 调整提示条「套用到参数」：放宽后的冗余上限 */
+  const handleApplyMaxWaste = useCallback(
+    (used: number) => {
+      setParamsWithDirty((prev) => ({ ...prev, maxWaste: used }));
+    },
+    [setParamsWithDirty],
+  );
+
+  /** 调整提示条「套用到参数」：降低后的投料速率（降到 0 = 停用该池，与调整链一致） */
+  const handleApplyPoolRate = useCallback(
+    (toPerMin: number) => {
+      setParamsWithDirty((prev) => {
+        const index = findAdjustTargetPool(prev);
+        if (index < 0 || !prev.oscPools) return prev;
+        const oscPools = prev.oscPools.map((cfg, i) => {
+          if (i !== index || !cfg) return cfg;
+          return toPerMin > 0
+            ? { ...cfg, maxPerMin: toPerMin }
+            : { ...cfg, maxPerMin: 0, enabled: false };
+        });
+        return { ...prev, oscPools };
+      });
+    },
+    [setParamsWithDirty],
+  );
+
   const runCalculation = useCallback(
     async (overrideParams: CalcParams | null = null) => {
       setIsLoading(true);
@@ -164,6 +206,8 @@ function AppContent({
 
       const calcParams = overrideParams || params;
 
+      // 第 8 步：先结束旧 promise（SolveCancelledError），再 terminate 旧 worker
+      solveRunRef.current?.cancel();
       workerRef.current?.terminate();
 
       const worker = new Worker(
@@ -176,26 +220,40 @@ function AppContent({
 
       try {
         type SolveResult = Extract<WorkerResponse, { type: "result" }>;
-        const payload = await new Promise<SolveResult>((resolve, reject) => {
-          worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
-            const data = event.data;
-            if (data.type === "result") {
-              resolve(data);
-            } else {
-              reject(new Error(data.message));
-            }
-          };
-          worker.onerror = (error) => {
-            reject(new Error(error.message || "Worker error"));
-          };
-          worker.postMessage({ type: "solve", params: calcParams });
-        });
+        const run = runWithSolveTimeout<SolveResult>(
+          (resolve, reject) => {
+            worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+              const data = event.data;
+              if (data.type === "result") {
+                resolve(data);
+              } else {
+                reject(new Error(data.message));
+              }
+            };
+            worker.onerror = (error) => {
+              reject(new Error(error.message || "Worker error"));
+            };
+            worker.postMessage({ type: "solve", params: calcParams });
+          },
+          {
+            timeoutMs: SOLVE_TIMEOUT_MS,
+            // 超时：立刻停掉 worker，promise 随后以 SolveTimeoutError 结束，finally 照常执行
+            onTimeout: () => worker.terminate(),
+          },
+        );
+        solveRunRef.current = run as SolveRun<unknown>;
+        const payload = await run.promise;
 
         setIsLoading(false);
 
         if (!payload.solutions || payload.solutions.length === 0) {
-          const diagnosis = diagnoseNoSolution(calcParams, t);
+          const diagnosis = diagnoseNoSolution(
+            calcParams,
+            t,
+            payload.poolPrecheck ?? null,
+          );
           setLastDiagnosis(diagnosis);
+          setLastPoolAdjust(payload.poolAdjust ?? null);
           setShowError(true);
           setSolutions([]);
           setMatrix(payload.matrix ?? null);
@@ -204,6 +262,7 @@ function AppContent({
         }
 
         setLastDiagnosis(null);
+        setLastPoolAdjust(null);
         setSolutions(payload.solutions);
         setMatrix(payload.matrix);
         setDefaultSelection(payload.defaultSelection);
@@ -222,9 +281,29 @@ function AppContent({
         setDirtyDismissed(false);
         lastCalcParamsRef.current = { ...calcParams };
       } catch (error) {
+        if (isSolveCancelledError(error)) {
+          // 被新一轮取代：状态由新一轮负责，这里什么都不动
+          return;
+        }
+        if (isSolveTimeoutError(error)) {
+          // 第 8 步：超时只提示，不清空上一次的有效结果
+          console.warn("Calculation timed out:", error);
+          setIsLoading(false);
+          setLastPoolAdjust(null);
+          setLastDiagnosis({
+            title: t("solveTimeoutTitle"),
+            primaryHint: t("diagSolveTimeout", {
+              seconds: Math.round(error.timeoutMs / 1000),
+            }),
+            secondaryHints: [],
+          });
+          setShowError(true);
+          return;
+        }
         console.error("Calculation failed:", error);
         setIsLoading(false);
         setLastDiagnosis(null);
+        setLastPoolAdjust(null);
         setShowError(true);
         setSolutions([]);
         setMatrix(null);
@@ -233,6 +312,9 @@ function AppContent({
         worker.terminate();
         if (workerRef.current === worker) {
           workerRef.current = null;
+        }
+        if (workerRef.current === null && solveRunRef.current?.isSettled()) {
+          solveRunRef.current = null;
         }
       }
     },
@@ -308,8 +390,11 @@ function AppContent({
   );
 
   const handleOpenShareModal = useCallback(() => {
-    const nextUrl = buildShareUrl(params as ShareParams);
-    const nextCode = buildGridCode(params as ShareParams);
+    const shareParams = !paramsDirty
+      ? (solutions[selectedIndex]?.effectiveParams ?? params)
+      : params;
+    const nextUrl = buildShareUrl(shareParams as ShareParams);
+    const nextCode = buildGridCode(shareParams as ShareParams);
     if (!nextUrl && !nextCode) {
       showShareStatus(t("shareFailed"));
       return;
@@ -323,7 +408,7 @@ function AppContent({
     }
     setShareGridCode(nextCode || "");
     setShareModalOpen(true);
-  }, [params, showShareStatus, t]);
+  }, [params, paramsDirty, solutions, selectedIndex, showShareStatus, t]);
 
   const handleCloseShareModal = useCallback(() => {
     setShareModalOpen(false);
@@ -666,6 +751,8 @@ function AppContent({
               onSelectSolution={setSelectedIndex}
               params={params}
               diagnosis={lastDiagnosis}
+              onApplyMaxWaste={handleApplyMaxWaste}
+              onApplyPoolRate={handleApplyPoolRate}
               matrix={matrix}
               defaultSelection={defaultSelection}
               profile={{
@@ -727,6 +814,7 @@ function AppContent({
         onDismiss={() => setShowError(false)}
         closeOnBackdrop={false}
         diagnosis={lastDiagnosis}
+        poolAdjust={lastPoolAdjust}
       />
       <SaveProfileModal
         show={profileModalOpen}

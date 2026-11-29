@@ -588,6 +588,12 @@ const WIDE_CONFIG_FIELDS = [
 const LAYOUT_FIELDS = [
   ...[...SHARE_FIELDS].sort((a, b) => a.index - b.index),
   ...WIDE_CONFIG_FIELDS,
+  createNumberField({
+    key: "maxWasteWide",
+    bits: 16,
+    max: 65535,
+    optional: true,
+  }),
 ];
 
 export interface ShareParams {
@@ -712,6 +718,10 @@ export function encodeShareParams(params: ShareParams | null): string | null {
   const flat = flattenOverrides(params);
   // v1.11.1: keep historical bit slots but always encode the wide-window values.
   flat.maxWaste = 1000;
+  flat.maxWasteWide =
+    Number(params.maxWaste) > GAME_CONFIG.solver.maxWaste
+      ? Number(params.maxWaste)
+      : 0;
   flat.minBatteryPercent = 5;
   flat.maxBranches = 4;
   // 目标功率超过历史 15 bit 上限时，历史槽写 32767，真值写尾部扩展槽
@@ -905,6 +915,9 @@ export function decodeShareParams(value: unknown): ShareParams | null {
   }
   // v1.11.1: keep historical bit slots on the wire, but lock solver-window values.
   decoded.maxWaste = 1000;
+  if (Number(decoded.maxWasteWide) > GAME_CONFIG.solver.maxWaste)
+    decoded.maxWaste = Number(decoded.maxWasteWide);
+  delete decoded.maxWasteWide;
   decoded.minBatteryPercent = 5;
   decoded.maxBranches = 4;
   return decoded;

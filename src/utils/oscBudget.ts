@@ -53,6 +53,13 @@ export function storagePortsFor(split3: number): number {
 /** 整方案默认可用的震荡系统设备容量 */
 export const DEFAULT_DEVICE_LIMIT = GAME_CONFIG.device.budget;
 
+export function normalizeDeviceLimit(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0
+    ? Math.min(DEFAULT_DEVICE_LIMIT, Math.floor(n))
+    : DEFAULT_DEVICE_LIMIT;
+}
+
 /** 单台满速耗料（个/分钟）：40s 电池 = 1.5 */
 export function fullSpeedPerMinute(fuel: Fuel): number {
   if (!(fuel.burnTime > 0)) return 0;

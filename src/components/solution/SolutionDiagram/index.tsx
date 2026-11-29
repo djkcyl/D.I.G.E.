@@ -363,7 +363,8 @@ export default function SolutionDiagram({
                   split2,
                   Boolean(solution?.excludeBelt),
                 ),
-                description: `${rated.remainderPerMin.toFixed(2)}${t("itemPerMin")} · ${t("diagramDevices")} ${branchDeviceCount(split2, split3, 0, false)}`,
+                // 第 1 步：显示实际投料（满速带 + 零头 30/D），向下取档后恒 ≤ 申请量 rated.maxPerMin
+                description: `${(rated.bands.generators * (60 / Math.max(fuel.burnTime, 1e-9)) + rated.remainderPerMin).toFixed(2)}${t("itemPerMin")} · ${t("diagramDevices")} ${branchDeviceCount(split2, split3, 0, false)}`,
               }
             : null,
       });

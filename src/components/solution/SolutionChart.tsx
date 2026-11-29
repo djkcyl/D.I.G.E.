@@ -1,4 +1,4 @@
-﻿import {
+import {
   Chart as ChartJS,
   type ChartOptions,
   Filler,
@@ -14,6 +14,12 @@ import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Line } from "react-chartjs-2";
 import { useI18n } from "../../i18n";
 import { formatTime } from "../../utils/constants";
+import {
+  type PoolSegments,
+  poolAverageWatt,
+  poolWattAt as poolWattAtSeconds,
+  resolveLogSecondsPerPoint,
+} from "../../utils/poolChartSegments";
 import { useTheme } from "../../utils/useTheme";
 
 const CHART_CANVAS_BG_DARK = "#111111";
@@ -58,6 +64,11 @@ const TARGET_SECONDS_PER_POINT = 4;
 const MAX_CHART_POINTS = 1000;
 const MIN_VISIBLE_SECONDS = TARGET_SECONDS_PER_POINT * 20;
 
+export type {
+  PoolSegment,
+  PoolSegments,
+} from "../../utils/poolChartSegments";
+
 export interface SolutionChartProps {
   solution?: {
     batteryLog?: number[];
@@ -68,12 +79,16 @@ export interface SolutionChartProps {
     preciseBurnStateLog?: number[][];
     poolPowerLog?: number[];
     period?: number;
+    /** 每个日志点代表的秒数（仿真 sampleStep） */
+    logSecondsPerPoint?: number;
   };
   targetPower: number;
   minBatteryThreshold?: number;
   batteryCapacity?: number;
   hideHoverDetails?: boolean;
   preciseValues?: boolean;
+  /** 自定义震荡热能池的分段功率：常驻部分恒定，震荡部分按周期起伏 */
+  poolSegments?: PoolSegments;
 }
 
 export default function SolutionChart({
@@ -83,6 +98,7 @@ export default function SolutionChart({
   batteryCapacity,
   hideHoverDetails = false,
   preciseValues = false,
+  poolSegments,
 }: SolutionChartProps) {
   const { t } = useI18n();
   const { isLight } = useTheme();
@@ -147,8 +163,15 @@ export default function SolutionChart({
     const rawBurnStateData = burnStateData;
     const rawPointCount = rawBatteryData.length;
     const rawPeriod = Math.max(0, solution?.period ?? 0);
-    const rawSecondsPerPoint =
-      rawPeriod > 0 && rawPointCount > 1 ? rawPeriod / (rawPointCount - 1) : 1;
+    const usingPreciseSource =
+      preciseValues && Array.isArray(solution?.preciseBatteryLog);
+    // 精确日志按仿真 sampleStep 采样（period ≥ 2000 时每点 ceil(period/500) 秒），不能把下标当秒
+    const logSecondsPerPoint = resolveLogSecondsPerPoint(solution);
+    const rawSecondsPerPoint = usingPreciseSource
+      ? logSecondsPerPoint
+      : rawPeriod > 0 && rawPointCount > 1
+        ? rawPeriod / (rawPointCount - 1)
+        : logSecondsPerPoint;
 
     let secondsPerPoint = rawSecondsPerPoint;
 
@@ -318,7 +341,12 @@ export default function SolutionChart({
     minBatteryThresholdValue === null
       ? t("minBatteryPercent")
       : `${t("minBatteryPercent")} (${minBatteryThresholdValue.toFixed(0)}%)`;
-  const hasPoolPower = poolData.some((value) => value > 0);
+  // 图例/标题判断用平均功率；折线亮灯段用瞬时功率 pulseWatt（都来自 poolPowerForRate 口径）
+  const poolTotalWatt = poolAverageWatt(poolSegments);
+  const poolWattAt = useCallback(
+    (seconds: number) => poolWattAtSeconds(poolSegments, seconds),
+    [poolSegments],
+  );
   const powerLineColor = isLight ? "#D97706" : "#d4ff00";
   const poolLineColor = isLight ? "#B45309" : "#ffd60a";
   const batteryLineColor = isLight ? "#0891B2" : "#4ecdc4";
@@ -362,13 +390,13 @@ export default function SolutionChart({
           tension: 0.1,
           yAxisID: "y",
         },
-        ...(hasPoolPower
+        ...(poolTotalWatt > 0
           ? [
               {
                 label: t("oscPoolPowerLine"),
                 data: xValues.map((x, i) => ({
                   x,
-                  y: poolData[i] ?? 0,
+                  y: poolData[i] ?? poolWattAt(i * secondsPerPoint),
                 })),
                 borderColor: poolLineColor,
                 borderWidth: 1.2,
@@ -429,8 +457,10 @@ export default function SolutionChart({
       burnStateDatasets,
       powerLineColor,
       powerFillColor,
-      hasPoolPower,
+      poolTotalWatt,
+      poolWattAt,
       poolData,
+      secondsPerPoint,
       poolLineColor,
       xValues,
       targetLineColor,

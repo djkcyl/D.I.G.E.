@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { CalcParams, SolutionResult } from "../../types/calc";
 import type { DecisionMatrixGrid, MatrixSelection } from "../../types/matrix";
@@ -6,6 +6,8 @@ import { MIN_BATTERY_CUTOFF } from "../../types/matrix";
 import type { PowerGridProfile } from "../../types/profile";
 import { findSelectionForSolution } from "../../utils/decisionMatrix";
 import type { DiagnosisResult } from "../../utils/failureDiagnose";
+import { buildPoolSegments } from "../../utils/poolChartSegments";
+import PoolAdjustNotice from "../PoolAdjustNotice";
 import CollapsibleSection from "../ui/CollapsibleSection";
 import FloatingPanel from "../ui/FloatingPanel";
 import Icon from "../ui/Icon";
@@ -39,6 +41,10 @@ export interface SolutionListProps {
   profile?: SolutionListProfileProps | null;
   matrix?: DecisionMatrixGrid | null;
   defaultSelection?: MatrixSelection | null;
+  /** 调整提示条「套用到参数」：把放宽后的冗余上限写回参数 */
+  onApplyMaxWaste?: (used: number) => void;
+  /** 调整提示条「套用到参数」：把降低后的投料速率写回参数 */
+  onApplyPoolRate?: (toPerMin: number) => void;
 }
 
 function formatWaste(value: number): string {
@@ -117,6 +123,8 @@ export default function SolutionList({
   profile = null,
   matrix = null,
   defaultSelection = null,
+  onApplyMaxWaste,
+  onApplyPoolRate,
 }: SolutionListProps) {
   const { t, locale } = useI18n();
   const [hideHoverDetails, setHideHoverDetails] = useState(false);
@@ -172,6 +180,7 @@ export default function SolutionList({
   const hasSolutions = Boolean(solutions && solutions.length > 0);
   const selectedSolution = hasSolutions ? solutions[selectedIndex] : undefined;
   const preferred = solutions[0] ?? null;
+  const displayParams = selectedSolution?.effectiveParams ?? params;
   const selection =
     (matrix && selectedSolution
       ? findSelectionForSolution(matrix, selectedSolution)
@@ -182,6 +191,16 @@ export default function SolutionList({
     // 双击：把悬浮窗拉回屏幕居中；单击：沿用上次拖动的位置
     if (centered) setPickerRecenter((n) => n + 1);
   };
+
+  /** 自定义震荡热能池分段：与 FactoryDesigner.poolSegments 同口径（亮灯段 = 燃料瞬时功率） */
+  const poolSegments = useMemo(
+    () =>
+      buildPoolSegments({
+        oscPools: displayParams.oscPools,
+        fuelOverrides: displayParams.fuelOverrides,
+      }),
+    [displayParams.oscPools, displayParams.fuelOverrides],
+  );
 
   const handleSelectCell = (
     _row: number,
@@ -276,7 +295,7 @@ export default function SolutionList({
                 <div className="flex-1 min-w-0 min-h-[190px]">
                   <DecisionMatrixDashboard
                     solution={selectedSolution}
-                    params={params}
+                    params={displayParams}
                     selection={selection}
                     profile={profile}
                   />
@@ -308,6 +327,28 @@ export default function SolutionList({
 
         {hasSolutions && selectedSolution ? (
           <>
+            {selectedSolution.poolOverSupply ? (
+              <div className="px-2 sm:px-4 pt-2 sm:pt-4">
+                <div
+                  role="alert"
+                  className="border-l-2 border-endfield-yellow bg-endfield-yellow/10 px-3 py-2 text-sm text-endfield-yellow leading-relaxed"
+                >
+                  {t("poolOverSupplyWarning", {
+                    overPercent: selectedSolution.poolOverSupply.overPercent,
+                    peak: Math.round(selectedSolution.poolOverSupply.peakW),
+                    target: Math.round(selectedSolution.poolOverSupply.targetW),
+                  })}
+                </div>
+              </div>
+            ) : null}
+            <PoolAdjustNotice
+              className="px-2 sm:px-4 pt-2 sm:pt-4"
+              wasteRelax={selectedSolution.wasteRelax}
+              poolAdjust={selectedSolution.poolAdjust}
+              requiredSurplusW={selectedSolution.requiredSurplusW}
+              onApplyMaxWaste={onApplyMaxWaste}
+              onApplyPoolRate={onApplyPoolRate}
+            />
             <div
               className={`${
                 collapsedSections.chart
@@ -331,6 +372,7 @@ export default function SolutionList({
                   setPreciseValues={setPreciseValues}
                   hideHoverDetails={hideHoverDetails}
                   setHideHoverDetails={setHideHoverDetails}
+                  poolSegments={poolSegments}
                 />
               </CollapsibleSection>
             </div>
@@ -374,7 +416,10 @@ export default function SolutionList({
                 expandLabel={t("expandSection")}
                 collapseLabel={t("collapseSection")}
               >
-                <SolutionDiagram solution={selectedSolution} params={params} />
+                <SolutionDiagram
+                  solution={selectedSolution}
+                  params={displayParams}
+                />
               </CollapsibleSection>
             </div>
           </>

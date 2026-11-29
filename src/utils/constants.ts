@@ -274,6 +274,8 @@ export const PARAM_LIMITS = {
 } as const;
 
 // 系统常量
+export const POOL_INPUT_BUFFER = 50;
+
 export const CONSTANTS = {
   BASE_POWER: GAME_CONFIG.grid.basePower, // 基地自带发电功率 (w)
   BELT_SPEED: GAME_CONFIG.grid.beltSpeed, // 传送带速度 (个/s)
