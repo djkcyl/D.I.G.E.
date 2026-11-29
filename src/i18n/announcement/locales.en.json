@@ -86,7 +86,9 @@
           "Game 1.7 support: added the HC Wuling Battery (6400W / 40s) as a selectable primary or secondary fuel.",
           "Repository, issue tracker and site metadata are centralised in one config for easier maintenance.",
           "Target power ceiling raised to 65535W; existing share-code fields stay unchanged, larger values use a new tail slot.",
-          "Added custom base and custom oscillation thermal pools: arrange base generators per fuel, or pick one battery with an items-per-minute cap and let the tool build the oscillation plan; power and fuel usage are included in the stats."
+          "Added custom base and custom oscillation thermal pools: arrange base generators per fuel, or pick one battery with an items-per-minute cap and let the tool build the oscillation plan; power and fuel usage are included in the stats.",
+          "Improved mobile plan switching with pinned controls, a draggable decision board, one-tap recentering, and a separate power and battery row.",
+          "Corrected custom-pool power, battery and device-budget calculations. Sharing preserves exact settings, feed adjustments retain existing full-speed pools, and failure hints and offline updates are improved."
         ]
       },
       {

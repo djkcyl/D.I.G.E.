@@ -162,6 +162,17 @@ export function poolUpMaxTenths(params: CalcParams, poolIndex: number): number {
   );
 }
 
+/** Lower only the remainder, preserving already configured full-speed pools. */
+function poolDownMinTenths(params: CalcParams, poolIndex: number): number {
+  const cfg = params.oscPools?.[poolIndex];
+  const fuel = resolveFuel(cfg?.fuelId ?? "none", params.fuelOverrides);
+  const split = splitPoolFeedForFuel(fuel, cfg?.maxPerMin);
+  return Math.min(
+    split.rateTenths,
+    Math.ceil(split.residentPerMin * 10 - 1e-9),
+  );
+}
+
 function isPoolActive(cfg: OscPoolConfig | null | undefined): boolean {
   if (!cfg || cfg.enabled === false) return false;
   if (!cfg.fuelId || cfg.fuelId === "none") return false;
@@ -228,20 +239,29 @@ export function planPoolAdjustSteps(
   base: number,
   fromTenths: number,
   upMaxTenths: number,
+  downMinTenths = 0,
 ): PlannedStep[] {
   const from = clampAdjustTenths(fromTenths);
   const upMax = clampAdjustTenths(upMaxTenths);
+  const downMin = Math.min(from, clampAdjustTenths(downMinTenths));
   const steps: PlannedStep[] = [];
   for (const tier of MAX_WASTE_RELAX_TIERS_W) {
     if (base < tier) {
       steps.push({ kind: "wasteRelax", maxWaste: tier, tenths: from });
     }
   }
-  for (let t = Math.ceil(from) - 1; t >= 0 && steps.length < 102; t -= 1) {
+  for (
+    let t = Math.ceil(from) - 1;
+    t >= downMin && steps.length < 102;
+    t -= 1
+  ) {
     steps.push({ kind: "down", maxWaste: base, tenths: t });
   }
-  if (from > 0 && !steps.some((s) => s.kind === "down" && s.tenths === 0))
-    steps.push({ kind: "down", maxWaste: base, tenths: 0 });
+  if (
+    from > downMin &&
+    !steps.some((s) => s.kind === "down" && s.tenths === downMin)
+  )
+    steps.push({ kind: "down", maxWaste: base, tenths: downMin });
   for (let t = Math.floor(from) + 1; t <= upMax && steps.length < 202; t += 1) {
     steps.push({ kind: "up", maxWaste: base, tenths: t });
   }
@@ -347,6 +367,7 @@ export function solveWithPoolAdjustChain(
       base,
       fromTenths,
       poolUpMaxTenths(params, poolIndex),
+      poolDownMinTenths(params, poolIndex),
     );
     const skipPrecheckAtZero = !hasOtherActivePool(params, poolIndex);
     for (const step of steps) {

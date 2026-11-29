@@ -2,7 +2,7 @@
   "items": [
     {
       "question": "What does target power mean?",
-      "answer": "Target power is the desired power output (in kW) for your thermal pool system. The tool will automatically calculate the optimal fuel configuration, splitter levels, and storage count based on this target."
+      "answer": "Target power is the desired power output (in W) for your thermal pool system. The tool will automatically calculate the optimal fuel configuration, splitter levels, and storage count based on this target."
     },
     {
       "question": "How do I use the decision board? Why is no solution found?",

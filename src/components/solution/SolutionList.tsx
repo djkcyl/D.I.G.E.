@@ -83,7 +83,9 @@ function StickyHud({
     : t("hudPlanTrigger", { count: row + 1, band: wasteLabel, waste });
 
   return (
-    <div className="h-[38px] px-2 sm:px-3 border-b border-endfield-gray-light bg-endfield-dark/90 backdrop-blur-[6px] flex items-center gap-2 min-w-0">
+    <div
+      className={`${isMobile ? "min-h-[38px] py-1 flex-wrap gap-y-1" : "h-[38px]"} px-2 sm:px-3 border-b border-endfield-gray-light bg-endfield-dark/90 backdrop-blur-[6px] flex items-center gap-2 min-w-0`}
+    >
       <button
         type="button"
         onClick={onOpenPicker}
@@ -92,7 +94,28 @@ function StickyHud({
       >
         {triggerLabel} ▾
       </button>
-      <div className="flex-1 min-w-0 text-xs text-endfield-text-light truncate">
+      {onOpenPickerCentered ? (
+        <button
+          type="button"
+          onClick={onOpenPickerCentered}
+          title={t("hudRecenterPicker")}
+          aria-label={t("hudRecenterPicker")}
+          className="shrink-0 h-7 px-2 text-xs border border-green-400/60 text-green-400 bg-green-400/10 hover:bg-green-400/20 hover:border-green-400 whitespace-nowrap"
+        >
+          {isMobile ? (
+            <Icon name="recenter" className="w-4 h-4" />
+          ) : (
+            t("hudRecenterPicker")
+          )}
+        </button>
+      ) : null}
+      <div
+        className={`text-xs text-endfield-text-light ${
+          isMobile
+            ? "order-last w-full shrink-0 leading-4"
+            : "flex-1 min-w-0 truncate"
+        }`}
+      >
         {t("currentPower")}: {power}w · {t("minBatteryShort")}: {minBat}%
       </div>
       {profile ? (
@@ -274,14 +297,16 @@ export default function SolutionList({
         <div ref={sentinelRef} className="h-px w-full" aria-hidden="true" />
 
         {isMobile ? (
-          <StickyHud
-            selectedSolution={selectedSolution}
-            selection={selection}
-            isMobile
-            onOpenPicker={() => openPicker(false)}
-            onOpenPickerCentered={() => openPicker(true)}
-            profile={profile}
-          />
+          <div className="sticky top-0 z-20">
+            <StickyHud
+              selectedSolution={selectedSolution}
+              selection={selection}
+              isMobile
+              onOpenPicker={() => setPickerOpen((prev) => !prev)}
+              onOpenPickerCentered={() => openPicker(true)}
+              profile={profile}
+            />
+          </div>
         ) : (
           <>
             <div className="p-2 sm:p-4 border-b border-endfield-gray-light bg-endfield-dark/50">
@@ -431,6 +456,7 @@ export default function SolutionList({
           show={pickerOpen}
           onClose={() => setPickerOpen(false)}
           title={t("decisionMatrixTitle")}
+          recenterSignal={pickerRecenter}
         >
           {matrixCard}
         </DecisionMatrixModal>

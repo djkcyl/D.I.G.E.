@@ -2,7 +2,7 @@
   "items": [
     {
       "question": "Was bedeutet Zielleistung?",
-      "answer": "Zielleistung ist die gewünschte Leistungsabgabe (in kW) für Ihr Thermal-Pool-System. Das Tool berechnet automatisch die optimale Brennstoffkonfiguration, Verzweigungsstufen und Speicheranzahl."
+      "answer": "Zielleistung ist die gewünschte Leistungsabgabe (in W) für Ihr Thermal-Pool-System. Das Tool berechnet automatisch die optimale Brennstoffkonfiguration, Verzweigungsstufen und Speicheranzahl."
     },
     {
       "question": "Wie nutze ich das Entscheidungsboard? Warum wird keine Lösung gefunden?",

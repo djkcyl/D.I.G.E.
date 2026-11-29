@@ -2,7 +2,7 @@
   "items": [
     {
       "question": "Que signifie la puissance cible ?",
-      "answer": "La puissance cible est la puissance de sortie souhaitée (en kW) pour votre système de pool thermique. L'outil calcule automatiquement la configuration optimale de carburant, les niveaux de répartition et le nombre de stockages."
+      "answer": "La puissance cible est la puissance de sortie souhaitée (en W) pour votre système de pool thermique. L'outil calcule automatiquement la configuration optimale de carburant, les niveaux de répartition et le nombre de stockages."
     },
     {
       "question": "Comment utiliser le plateau de décision ? Pourquoi aucune solution n'est trouvée ?",

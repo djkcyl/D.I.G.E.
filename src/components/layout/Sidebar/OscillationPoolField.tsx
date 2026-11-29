@@ -14,6 +14,7 @@ import {
   computePoolBatteryNeed,
   poolSurplusHintWatt,
 } from "../../../utils/poolBatteryPrecheck";
+import { splitPoolFeed } from "../../../utils/poolFeedSplit";
 import type { SelectOption } from "../../ui/Select";
 import Select from "../../ui/Select";
 import Toggle from "../../ui/Toggle";
@@ -94,6 +95,11 @@ export default function OscillationPoolField({
   // 第 7 步：0/非法 → 48，其余限制在 1..48
   const deviceLimit = normalizeDeviceLimit(active?.deviceLimit);
   const maxPerMin = active?.maxPerMin ?? 0;
+  const feed = splitPoolFeed(
+    active?.fuelId ?? "none",
+    maxPerMin,
+    params.fuelOverrides,
+  );
   const range = fuel ? singleBranchRange(fuel, { deviceLimit }) : null;
   const rated = fuel
     ? poolPowerForRate(fuel, maxPerMin, { deviceLimit })
@@ -383,6 +389,20 @@ export default function OscillationPoolField({
                         {fmt(rated.deviceCost)} / {deviceLimit}
                       </span>
                     </div>
+                    {feed.residentCount > 0 && (
+                      <p className="text-endfield-text/60">
+                        {t(
+                          feed.needsOscillation
+                            ? "oscPoolFeedSplit"
+                            : "oscPoolFeedBandOnly",
+                          {
+                            count: feed.residentCount,
+                            rate: fmt(feed.fullSpeedPerMin, 2),
+                            remainder: fmt(feed.remainderPerMin, 2),
+                          },
+                        )}
+                      </p>
+                    )}
                     {rated.bands.generators > 0 ? (
                       <p className="text-endfield-text/60">
                         {t("oscPoolBandBreakdown", {

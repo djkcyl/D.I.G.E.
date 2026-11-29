@@ -2,7 +2,7 @@
   "items": [
     {
       "question": "Apa yang dimaksud dengan daya target?",
-      "answer": "Daya target adalah jumlah daya keluaran (dalam kW) yang ingin dicapai oleh sistem thermal pool Anda. Alat ini akan otomatis menghitung konfigurasi bahan bakar, level splitter, dan jumlah penyimpanan yang optimal berdasarkan target tersebut."
+      "answer": "Daya target adalah jumlah daya keluaran (dalam W) yang ingin dicapai oleh sistem thermal pool Anda. Alat ini akan otomatis menghitung konfigurasi bahan bakar, level splitter, dan jumlah penyimpanan yang optimal berdasarkan target tersebut."
     },
     {
       "question": "Bagaimana memakai papan keputusan? Kenapa tidak ditemukan solusi?",
