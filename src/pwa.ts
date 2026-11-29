@@ -20,9 +20,14 @@ export function initPWA() {
     onOfflineReady() {
       // silently ready
     },
+    onRegisteredSW(_url, registration) {
+      if (!registration) return;
+      setInterval(() => {
+        if (!navigator.onLine) return;
+        void registration.update().catch((error) => {
+          console.warn("Service worker update check failed:", error);
+        });
+      }, UPDATE_CHECK_INTERVAL);
+    },
   });
-
-  setInterval(() => {
-    updateSW(false);
-  }, UPDATE_CHECK_INTERVAL);
 }

@@ -86,7 +86,9 @@
           "Prise en charge du jeu 1.7 : ajout de la batterie Wuling haute capacité (6400 W / 40 s), utilisable en carburant principal ou secondaire.",
           "Dépôt, suivi des problèmes et métadonnées du site sont regroupés dans une seule configuration, plus simple à maintenir.",
           "Plafond de puissance cible porté à 65535 W ; le format des codes de partage reste identique, les valeurs supérieures passent par un nouveau champ de fin.",
-          "Ajout des pools thermiques permanents et d'oscillation personnalisés : placez vos générateurs permanents par carburant, ou choisissez une batterie avec un plafond d'objets par minute pour générer l'oscillation ; puissance et consommation sont intégrées aux statistiques."
+          "Ajout des pools thermiques permanents et d'oscillation personnalisés : placez vos générateurs permanents par carburant, ou choisissez une batterie avec un plafond d'objets par minute pour générer l'oscillation ; puissance et consommation sont intégrées aux statistiques.",
+          "Navigation mobile améliorée avec commandes fixes, tableau déplaçable, recentrage en un geste et ligne dédiée à la puissance et à la batterie.",
+          "Calculs de puissance, de batterie et de budget corrigés. Le partage conserve les réglages exacts et les ajustements gardent les pools à plein régime. Les diagnostics et mises à jour hors ligne sont améliorés."
         ]
       },
       {

@@ -98,8 +98,8 @@ src/
   components/        # UI 组件（侧边栏、图表、流程图、公告等）
   i18n/              # 多语言资源与 I18nProvider
   utils/             # 求解器、常量、分享参数编码
-  App.jsx            # 应用主流程
-  main.jsx           # 入口（Sentry / Clarity 初始化）
+  App.tsx            # 应用主流程
+  main.tsx           # 入口（Sentry / Clarity 初始化）
 scripts/
   i18n.ts            # 统一 i18n CLI（translate + prune）
 ```
@@ -126,7 +126,7 @@ scripts/
 
 ## 贡献说明
 
-- 组件使用 `.jsx` + Hooks。
+- 组件使用 `.tsx` + Hooks。
 - 样式使用 Tailwind 工具类。
 - 涉及 i18n key 变更时，必须使用 `scripts/i18n.ts`，禁止手改 locale JSON。
 
