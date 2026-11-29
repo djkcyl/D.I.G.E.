@@ -176,6 +176,7 @@ interface OscillatingSolutionInput {
   burnStateLog: number[][];
   preciseBatteryLog: number[];
   precisePowerLog: number[];
+  poolPowerLog?: number[];
   preciseBurnStateLog: number[][];
 }
 
@@ -473,6 +474,7 @@ function buildSolutionOutput({
     burnStateLog: solution.burnStateLog,
     preciseBatteryLog: solution.preciseBatteryLog,
     precisePowerLog: solution.precisePowerLog,
+    poolPowerLog: solution.poolPowerLog,
     preciseBurnStateLog: solution.preciseBurnStateLog,
     fuelConsumption: {
       base: {
@@ -507,7 +509,18 @@ function normalizePhaseOffsetCells(value: unknown): number {
   );
 }
 
+interface SimulationBranch {
+  denominator: number;
+  phaseOffsetCells?: number;
+  branchInterval?: number;
+  localDenominator?: number;
+  baseInterval?: number;
+  fuel?: Fuel;
+}
+
 interface SimulatorParams {
+  poolBranches?: SimulationBranch[];
+  poolBasePower?: number;
   targetPower: number;
   minBatteryPercent: number;
   batteryCapacity: number;
@@ -527,6 +540,7 @@ interface SimulateCycleSuccess {
   burnStateLog: number[][];
   preciseBatteryLog: number[];
   precisePowerLog: number[];
+  poolPowerLog?: number[];
   preciseBurnStateLog: number[][];
 }
 
@@ -539,6 +553,8 @@ interface SimulateCycleFailure {
 type SimulateCycleResult = SimulateCycleSuccess | SimulateCycleFailure;
 
 class PowerCycleSimulator {
+  poolBranches: SimulationBranch[];
+  poolBasePower: number;
   targetPower: number;
   minBatteryPercent: number;
   batteryCapacity: number;
@@ -549,7 +565,11 @@ class PowerCycleSimulator {
     minBatteryPercent,
     batteryCapacity,
     inputInterval,
+    poolBranches = [],
+    poolBasePower = 0,
   }: SimulatorParams) {
+    this.poolBranches = poolBranches;
+    this.poolBasePower = poolBasePower;
     this.targetPower = targetPower;
     this.minBatteryPercent = minBatteryPercent;
     this.batteryCapacity = batteryCapacity;
@@ -584,27 +604,23 @@ class PowerCycleSimulator {
     if (intervals.length === 0) {
       return this.inputInterval;
     }
-    // LCM in milliseconds to avoid float drift (e.g. 10/3 s)
-    const maxPeriodMs = MAX_SIMULATION_DURATION * 1000;
-    const toMs = (sec: number) => {
-      if (!Number.isFinite(sec) || sec <= 0) return Number.POSITIVE_INFINITY;
-      return Math.max(1, Math.round(sec * 1000));
-    };
-    let periodMs = toMs(intervals[0]);
-    if (!Number.isFinite(periodMs) || periodMs > maxPeriodMs) {
-      return Number.POSITIVE_INFINITY;
+    // Find a common rational unit, including 10/3-second limiter intervals.
+    let scale = 1;
+    while (
+      scale <= 1000 &&
+      intervals.some(
+        (iv) => Math.abs(iv * scale - Math.round(iv * scale)) > 1e-6,
+      )
+    )
+      scale += 1;
+    if (scale > 1000) return Infinity;
+    let period = 1;
+    for (const interval of intervals) {
+      if (!Number.isFinite(interval) || interval <= 0) return Infinity;
+      period = this._lcm(period, Math.round(interval * scale));
+      if (period / scale > MAX_SIMULATION_DURATION) return Infinity;
     }
-    for (let i = 1; i < intervals.length; i += 1) {
-      const next = toMs(intervals[i]);
-      if (!Number.isFinite(next) || next > maxPeriodMs) {
-        return Number.POSITIVE_INFINITY;
-      }
-      periodMs = this._lcm(periodMs, next);
-      if (!Number.isFinite(periodMs) || periodMs > maxPeriodMs) {
-        return Number.POSITIVE_INFINITY;
-      }
-    }
-    return periodMs / 1000;
+    return period / scale;
   }
 
   _resolveBranchInterval(branch: {
@@ -633,26 +649,44 @@ class PowerCycleSimulator {
 
   simulateCycle(
     baseConfig: { totalPower: number },
-    oscillatingBranches: Array<{
-      denominator: number;
-      phaseOffsetCells?: number;
-      branchInterval?: number;
-      localDenominator?: number;
-      baseInterval?: number;
-      fuel?: Fuel;
-    }>,
+    oscillatingBranches: SimulationBranch[],
     fuel: Fuel,
   ): SimulateCycleResult {
-    const branchIntervals = oscillatingBranches.map((b) =>
-      this._resolveBranchInterval(b),
+    const branches = [...oscillatingBranches, ...this.poolBranches];
+    const systemCount = oscillatingBranches.length;
+    const constantPower = baseConfig.totalPower + this.poolBasePower;
+    const branchFuels = branches.map((b) => b.fuel ?? fuel);
+    const intervals = branches.map((b, i) =>
+      Math.max(this._resolveBranchInterval(b), branchFuels[i].burnTime),
     );
-    // Early prune: any branch with absurd feed interval → battery physics fail
-    for (const iv of branchIntervals) {
-      if (!Number.isFinite(iv) || iv <= 0 || iv > MAX_BRANCH_INTERVAL) {
-        return { success: false, reason: "period_too_long" };
-      }
+    if (
+      intervals.some(
+        (iv) => !Number.isFinite(iv) || iv <= 0 || iv > MAX_BRANCH_INTERVAL,
+      )
+    ) {
+      return { success: false, reason: "period_too_long" };
     }
-    const period = this._getCyclePeriodFromIntervals(branchIntervals);
+    if (branches.length === 0) {
+      if (constantPower < this.targetPower)
+        return { success: false, reason: "battery_below_min" };
+      return {
+        success: true,
+        period: 0,
+        avgPower: constantPower,
+        waste: constantPower - this.targetPower,
+        variance: 0,
+        minBattery: this.batteryCapacity,
+        minBatteryPercent: 100,
+        batteryLog: [this.batteryCapacity, this.batteryCapacity],
+        powerLog: [constantPower, constantPower],
+        burnStateLog: [],
+        preciseBatteryLog: [this.batteryCapacity, this.batteryCapacity],
+        precisePowerLog: [constantPower, constantPower],
+        preciseBurnStateLog: [],
+        poolPowerLog: [this.poolBasePower, this.poolBasePower],
+      };
+    }
+    const period = this._getCyclePeriodFromIntervals(intervals);
     if (
       !Number.isFinite(period) ||
       period <= 0 ||
@@ -660,150 +694,126 @@ class PowerCycleSimulator {
     ) {
       return { success: false, reason: "period_too_long" };
     }
-
-    const warmupCycles = WARMUP_CYCLES;
-    const maxPhaseOffset = oscillatingBranches.reduce((maxOffset, branch) => {
-      const offsetSeconds =
-        normalizePhaseOffsetCells(branch.phaseOffsetCells) *
-        CONSTANTS.BELT_INTERVAL;
-      return Math.max(maxOffset, offsetSeconds);
-    }, 0);
-    const warmupDuration = Math.max(
-      period * warmupCycles,
-      maxPhaseOffset + period,
+    const phases = branches.map(
+      (b) =>
+        normalizePhaseOffsetCells(b.phaseOffsetCells) * CONSTANTS.BELT_INTERVAL,
     );
-    const totalDuration = warmupDuration + period;
-    const timelineSize = Math.ceil(totalDuration);
-    // Hard memory fence: refuse allocation of runaway timelines
-    if (
-      !Number.isFinite(timelineSize) ||
-      timelineSize <= 0 ||
-      timelineSize > MAX_TIMELINE_SAMPLES
-    ) {
+    const warmup = Math.max(
+      period * WARMUP_CYCLES,
+      Math.max(...phases) + period,
+    );
+    const duration = warmup + period;
+    if (duration > MAX_TIMELINE_SAMPLES)
       return { success: false, reason: "period_too_long" };
-    }
 
-    const powerTimeline = new Array(timelineSize).fill(0);
-    const branchBurnTimeline = oscillatingBranches.map(() =>
-      new Array(timelineSize).fill(0),
-    );
-
-    for (const [branchIndex, branch] of oscillatingBranches.entries()) {
-      const inputInterval = branchIntervals[branchIndex];
-      if (!Number.isFinite(inputInterval) || inputInterval <= 0) {
-        continue;
-      }
-      const phaseOffsetCells = normalizePhaseOffsetCells(
-        branch.phaseOffsetCells,
-      );
-      const branchStartTime = phaseOffsetCells * CONSTANTS.BELT_INTERVAL;
-      let lastBurnEnd = 0;
-
-      for (let t = branchStartTime; t < totalDuration; t += inputInterval) {
-        const branchFuel = branch.fuel ?? fuel;
-        const burnStart = Math.max(t, lastBurnEnd);
-        const burnEnd = burnStart + branchFuel.burnTime;
-        lastBurnEnd = burnEnd;
-
-        const start = Math.floor(burnStart);
-        const end = Math.min(Math.ceil(burnEnd), totalDuration);
-        for (let i = start; i < end; i += 1) {
-          powerTimeline[i] += branchFuel.power;
-          branchBurnTimeline[branchIndex][i] = 1;
-        }
+    // Integrate at every burn boundary so fractional intervals preserve energy
+    // and battery minima between the evenly spaced chart samples are checked.
+    const events: Array<{
+      time: number;
+      branch?: number;
+      state?: number;
+      sample?: number;
+    }> = [{ time: 0 }, { time: warmup }, { time: duration }];
+    for (let i = 0; i < branches.length; i += 1) {
+      for (let t = phases[i]; t <= duration; t += intervals[i]) {
+        events.push({ time: Math.round(t * 1e9) / 1e9, branch: i, state: 1 });
+        const end = t + branchFuels[i].burnTime;
+        if (end <= duration)
+          events.push({
+            time: Math.round(end * 1e9) / 1e9,
+            branch: i,
+            state: 0,
+          });
       }
     }
-
-    const checkStart = Math.floor(warmupDuration);
-    const checkEnd = Math.floor(totalDuration);
-    const cyclePower = powerTimeline.slice(checkStart, checkEnd);
-
-    const minBatteryRequired =
-      (this.batteryCapacity * this.minBatteryPercent) / 100;
-    let battery = this.batteryCapacity;
-    let minBattery = battery;
+    const sampleCount = Math.ceil(period);
+    for (let i = 0; i <= sampleCount; i += 1) {
+      events.push({
+        time: Math.round((warmup + (period * i) / sampleCount) * 1e9) / 1e9,
+        sample: i,
+      });
+    }
+    events.sort((a, b) => a.time - b.time);
+    const states = branches.map(() => 0);
     const batteryLog: number[] = [];
     const powerLog: number[] = [];
+    const poolPowerLog: number[] = [];
     const burnStateLog = oscillatingBranches.map(() => [] as number[]);
-    const preciseBatteryLog: number[] = [];
-    const precisePowerLog: number[] = [];
-    const preciseBurnStateLog = oscillatingBranches.map(() => [] as number[]);
-
-    for (let t = 0; t < checkStart; t += 1) {
-      const supply = baseConfig.totalPower + powerTimeline[t];
-      battery += supply - this.targetPower;
-      if (battery > this.batteryCapacity) {
-        battery = this.batteryCapacity;
-      }
-      if (battery < 0) {
+    let battery = this.batteryCapacity;
+    let minBattery = battery;
+    let supply = constantPower;
+    let poolSupply = this.poolBasePower;
+    let previousTime = 0;
+    let squaredPower = 0;
+    let index = 0;
+    while (index < events.length) {
+      const time = events[index].time;
+      const elapsed = time - previousTime;
+      battery = Math.min(
+        this.batteryCapacity,
+        battery + (supply - this.targetPower) * elapsed,
+      );
+      if (battery < -1e-6)
         return { success: false, reason: "battery_depleted_preheat" };
+      if (previousTime >= warmup - 1e-8) {
+        squaredPower += supply * supply * elapsed;
       }
-    }
-
-    const sampleStep = period >= 2000 ? Math.ceil(period / 500) : 1;
-    for (let t = checkStart; t < checkEnd; t += 1) {
-      const supply = baseConfig.totalPower + powerTimeline[t];
-      battery += supply - this.targetPower;
-
-      if (battery > this.batteryCapacity) {
-        battery = this.batteryCapacity;
+      if (time >= warmup - 1e-8) {
+        minBattery = Math.min(minBattery, battery);
+        if (
+          battery <
+          (this.batteryCapacity * this.minBatteryPercent) / 100 - 1e-6
+        ) {
+          return { success: false, reason: "battery_below_min", minBattery };
+        }
       }
-      if (battery < minBattery) {
-        minBattery = battery;
+      let sample: number | undefined;
+      while (
+        index < events.length &&
+        Math.abs(events[index].time - time) < 1e-8
+      ) {
+        const event = events[index++];
+        if (event.branch !== undefined) states[event.branch] = event.state ?? 0;
+        if (event.sample !== undefined) sample = event.sample;
       }
-
-      if (period < 2000 || (t - checkStart) % sampleStep === 0) {
+      supply = constantPower;
+      poolSupply = this.poolBasePower;
+      for (let i = 0; i < states.length; i += 1) {
+        const power = states[i] * branchFuels[i].power;
+        supply += power;
+        if (i >= systemCount) poolSupply += power;
+      }
+      if (sample !== undefined) {
         batteryLog.push(battery);
         powerLog.push(supply);
-        for (let i = 0; i < burnStateLog.length; i += 1) {
-          burnStateLog[i].push(branchBurnTimeline[i][t]);
-        }
+        poolPowerLog.push(poolSupply);
+        for (let i = 0; i < systemCount; i += 1)
+          burnStateLog[i].push(states[i]);
       }
-
-      // Cap precise logs: full 1Hz only for short cycles; long cycles reuse sampleStep
-      if (period < 2000 || (t - checkStart) % sampleStep === 0) {
-        preciseBatteryLog.push(battery);
-        precisePowerLog.push(supply);
-        for (let i = 0; i < preciseBurnStateLog.length; i += 1) {
-          preciseBurnStateLog[i].push(branchBurnTimeline[i][t]);
-        }
-      }
-
-      if (battery < minBatteryRequired) {
-        return {
-          success: false,
-          reason: "battery_below_min",
-          minBattery,
-        };
-      }
+      previousTime = time;
     }
-
     const avgPower =
-      cyclePower.reduce((sum: number, p: number) => sum + p, 0) /
-        cyclePower.length +
-      baseConfig.totalPower;
-    const variance =
-      cyclePower.reduce(
-        (sum: number, p: number) =>
-          sum + (p - (avgPower - baseConfig.totalPower)) ** 2,
+      constantPower +
+      branches.reduce(
+        (sum, _, i) =>
+          sum + (branchFuels[i].power * branchFuels[i].burnTime) / intervals[i],
         0,
-      ) / cyclePower.length;
-    const waste = avgPower - this.targetPower;
-
+      );
     return {
       success: true,
       period,
       avgPower,
-      waste,
-      variance,
+      waste: avgPower - this.targetPower,
+      variance: Math.max(0, squaredPower / period - avgPower * avgPower),
       minBattery,
       minBatteryPercent: (minBattery / this.batteryCapacity) * 100,
       batteryLog,
       powerLog,
       burnStateLog,
-      preciseBatteryLog,
-      precisePowerLog,
-      preciseBurnStateLog,
+      poolPowerLog,
+      preciseBatteryLog: batteryLog,
+      precisePowerLog: powerLog,
+      preciseBurnStateLog: burnStateLog,
     };
   }
 }
@@ -853,13 +863,9 @@ export class FactoryDesigner {
   poolDeviceCost: number;
   /** 扣掉池占用后，留给系统震荡分支的设备预算 */
   deviceBudget: number;
-  /** 自定义震荡热能池的分段功率（供曲线还原方波） */
-  poolSegments: Array<{
-    constant: number;
-    remainderWatt: number;
-    cycle: number;
-    onDuration: number;
-  }>;
+  poolBranches: SimulationBranch[];
+  poolBasePower: number;
+  poolsFeasible: boolean;
   /** 自定义震荡热能池：按燃料汇总（满速带 / 余量震荡），供燃料 BOM 计算 */
   poolFuelStats: Map<
     string,
@@ -945,7 +951,9 @@ export class FactoryDesigner {
     // 自定义震荡热能池：投料量上限 → 满速带 + 余量震荡，功率从目标缺口里扣除
     this.poolPower = 0;
     this.poolDeviceCost = 0;
-    this.poolSegments = [];
+    this.poolBranches = [];
+    this.poolBasePower = 0;
+    this.poolsFeasible = true;
     this.poolFuelStats = new Map();
     for (const poolCfg of params.oscPools ?? []) {
       if (!poolCfg || poolCfg.enabled === false) continue;
@@ -955,19 +963,22 @@ export class FactoryDesigner {
       const perMin = Number(poolCfg.maxPerMin) || 0;
       if (!(perMin > 0)) continue;
       const rated = poolPowerForRate(poolFuel, perMin, {
-        deviceLimit:
-          Math.max(1, Number(poolCfg.deviceLimit) || 0) || DEFAULT_DEVICE_LIMIT,
+        deviceLimit: Math.max(
+          0,
+          Number(poolCfg.deviceLimit ?? DEFAULT_DEVICE_LIMIT),
+        ),
       });
+      this.poolsFeasible &&= rated.feasible;
       this.poolPower += rated.watt;
+      this.poolBasePower += rated.bands.watt;
       this.poolDeviceCost += rated.deviceCost;
-      const cycle =
-        rated.remainderDenominator != null ? 2 * rated.remainderDenominator : 0;
-      this.poolSegments.push({
-        constant: rated.bands.watt,
-        remainderWatt: rated.remainderWatt,
-        cycle,
-        onDuration: cycle > 0 ? Math.min(poolFuel.burnTime, cycle) : 0,
-      });
+      if (rated.remainderDenominator !== null) {
+        this.poolBranches.push({
+          denominator: rated.remainderDenominator,
+          branchInterval: CONSTANTS.BELT_INTERVAL * rated.remainderDenominator,
+          fuel: poolFuel,
+        });
+      }
       const stat = this.poolFuelStats.get(poolFuel.id) ?? {
         bandCount: 0,
         bandWatt: 0,
@@ -980,15 +991,14 @@ export class FactoryDesigner {
       stat.oscWatt += rated.remainderWatt;
       this.poolFuelStats.set(poolFuel.id, stat);
     }
-    this.poolPower = Math.min(this.poolPower, Number(params.targetPower) || 0);
+    this.poolsFeasible &&= this.poolDeviceCost <= DEFAULT_DEVICE_LIMIT;
     this.deviceBudget = Math.max(0, DEFAULT_DEVICE_LIMIT - this.poolDeviceCost);
-    this.targetPower = Math.max(
-      0,
-      (Number(params.targetPower) || 0) - this.poolPower,
-    );
+    this.targetPower = params.targetPower - this.poolPower;
     this.validDenominators = generateValidDenominators();
     this.simulator = new PowerCycleSimulator({
-      targetPower: this.targetPower,
+      targetPower: params.targetPower,
+      poolBranches: this.poolBranches,
+      poolBasePower: this.poolBasePower,
       minBatteryPercent: this.minBatteryPercent,
       batteryCapacity: this.batteryCapacity,
       inputInterval: Number.isFinite(this.inputInterval)
@@ -1265,6 +1275,11 @@ export class FactoryDesigner {
 
       for (const comboIdx of combinations) {
         const combo = comboIdx.map((i) => branchOptions[i]);
+        if (
+          combo.reduce((sum, opt) => sum + opt.deviceCost, 0) >
+          this.deviceBudget
+        )
+          continue;
         const theoryPower = combo.reduce((sum, opt) => sum + opt.power, 0);
         const theoryTotal = baseConfig.totalPower + theoryPower;
         const theoryWaste = theoryTotal - this.targetPower;
@@ -1343,6 +1358,7 @@ export class FactoryDesigner {
             burnStateLog: result.burnStateLog ?? [],
             preciseBatteryLog: result.preciseBatteryLog ?? [],
             precisePowerLog: result.precisePowerLog ?? [],
+            poolPowerLog: result.poolPowerLog,
             preciseBurnStateLog: result.preciseBurnStateLog ?? [],
           });
         }
@@ -1375,7 +1391,8 @@ export class FactoryDesigner {
           o.power <= maxSinglePower &&
           Number.isFinite(o.branchInterval) &&
           o.branchInterval > 0 &&
-          o.branchInterval <= MAX_BRANCH_INTERVAL,
+          o.branchInterval <= MAX_BRANCH_INTERVAL &&
+          o.deviceCost <= this.deviceBudget,
       )
       .sort((a, b) => {
         if (a.hardwareCost !== b.hardwareCost)
@@ -1468,6 +1485,7 @@ export class FactoryDesigner {
       burnStateLog: result.burnStateLog ?? [],
       preciseBatteryLog: result.preciseBatteryLog ?? [],
       precisePowerLog: result.precisePowerLog ?? [],
+      poolPowerLog: result.poolPowerLog,
       preciseBurnStateLog: result.preciseBurnStateLog ?? [],
     };
   }
@@ -1487,7 +1505,11 @@ export class FactoryDesigner {
     let simCount = 0;
 
     const tryCombo = (opts: BranchLimiterPlan[], fuels: Fuel[]): boolean => {
-      // returns true if budget exhausted
+      if (
+        opts.reduce((sum, opt) => sum + opt.deviceCost, 0) > this.deviceBudget
+      )
+        return false;
+      // returns true if simulation budget exhausted
       if (simCount >= MAX_SIM_CALLS) return true;
       const theoryPower = opts.reduce((sum, o) => sum + o.power, 0);
       const theoryWaste =
@@ -1673,7 +1695,7 @@ export class FactoryDesigner {
     const directBaseOutputs = useLayeredOnly
       ? (() => {
           const waste = baseConfig.totalPower - this.targetPower;
-          if (waste < 0 || waste > this.maxWaste) return [] as SolutionResult[];
+          if (waste < 0) return [] as SolutionResult[];
           const fuelBOM = buildUnifiedBOM(
             layeredBaseDetails,
             null,
@@ -1798,7 +1820,18 @@ export class FactoryDesigner {
       uniqueSolutions.push(solution);
     }
 
-    const outputs: SolutionResult[] = [...directBaseOutputs];
+    const outputs: SolutionResult[] = [];
+    for (const output of directBaseOutputs) {
+      const result = this.simulator.simulateCycle(
+        output.baseConfig,
+        [],
+        this.primaryFuel,
+      );
+      if (result.success) {
+        const { success: _success, ...simulation } = result;
+        outputs.push({ ...output, ...simulation });
+      }
+    }
     for (const solution of uniqueSolutions) {
       const oscillatingFuelPerSec = solution.branches
         ? solution.branches.reduce(
@@ -1881,21 +1914,6 @@ export class FactoryDesigner {
     return outputs;
   }
 
-  /** 自定义震荡热能池的合并周期（各段周期的最小公倍数，封顶 600s） */
-  private _poolCyclePeriod(): number {
-    const cycles = this.poolSegments
-      .map((seg) => seg.cycle)
-      .filter((c) => Number.isFinite(c) && c > 1);
-    if (cycles.length === 0) return 0;
-    const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
-    let lcm = cycles[0];
-    for (let i = 1; i < cycles.length; i += 1) {
-      lcm = (lcm * cycles[i]) / gcd(lcm, cycles[i]);
-      if (lcm > 600) return 600;
-    }
-    return Math.round(lcm);
-  }
-
   private _buildOutputSignature(solution: SolutionResult): string {
     const round = (value: number, digits: number): number => {
       const factor = 10 ** digits;
@@ -1924,9 +1942,11 @@ export class FactoryDesigner {
   }
 
   solve(): SudokuDecisionMatrix {
+    if (!this.poolsFeasible)
+      return buildSudokuDecisionMatrix([], this.secondaryFuel?.id);
     const savedAuto = this.autoPlanBasePools;
     this.autoPlanBasePools = true;
-    const trackA = this.runOscillationPipelines();
+    const trackA = savedAuto === false ? [] : this.runOscillationPipelines();
     this.autoPlanBasePools = false;
     const trackB = this.runOscillationPipelines();
     this.autoPlanBasePools = savedAuto;
@@ -1938,71 +1958,6 @@ export class FactoryDesigner {
       if (seenSignatures.has(signature)) continue;
       seenSignatures.add(signature);
       merged.push(sol);
-    }
-
-    // 自定义震荡热能池的功率已在目标里扣除，这里加回展示值，waste 口径保持不变
-    if (this.poolPower > 0) {
-      const poolAt = (seconds: number): number =>
-        this.poolSegments.reduce((sum, seg) => {
-          const on =
-            seg.cycle > 0 && seconds % seg.cycle < seg.onDuration
-              ? seg.remainderWatt
-              : 0;
-          return sum + seg.constant + on;
-        }, 0);
-      const cyclePeriod = this._poolCyclePeriod();
-      // 原始目标（未扣池功率），用于合成纯常驻 + 池方案的曲线
-      const originalTarget = this.targetPower + this.poolPower;
-
-      for (const sol of merged) {
-        sol.avgPower += this.poolPower;
-        const isPureBase = !sol.oscillating || sol.oscillating.length === 0;
-
-        if (isPureBase && cyclePeriod > 1) {
-          // 纯常驻方案本身没有周期，用池的周期展开一条真实曲线
-          const len = cyclePeriod + 1;
-          const basePower = sol.baseConfig.totalPower;
-          const poolSeries: number[] = [];
-          const powerSeries: number[] = [];
-          const batterySeries: number[] = [];
-          let battery = this.batteryCapacity;
-          let minBattery = battery;
-          for (let t = 0; t < len; t += 1) {
-            const poolWatt = poolAt(t);
-            const supply = basePower + poolWatt;
-            poolSeries.push(poolWatt);
-            powerSeries.push(supply);
-            if (t > 0) {
-              battery += supply - originalTarget;
-              if (battery > this.batteryCapacity)
-                battery = this.batteryCapacity;
-              if (battery < 0) battery = 0;
-              if (battery < minBattery) minBattery = battery;
-            }
-            batterySeries.push(battery);
-          }
-          sol.powerLog = powerSeries;
-          sol.poolPowerLog = poolSeries;
-          sol.batteryLog = batterySeries;
-          sol.precisePowerLog = [...powerSeries];
-          sol.preciseBatteryLog = [...batterySeries];
-          sol.period = cyclePeriod;
-          sol.minBattery = minBattery;
-          sol.minBatteryPercent = (minBattery / this.batteryCapacity) * 100;
-          continue;
-        }
-
-        if (Array.isArray(sol.powerLog)) {
-          const poolSeries = sol.powerLog.map((_, i) => poolAt(i));
-          sol.poolPowerLog = poolSeries;
-          sol.powerLog = sol.powerLog.map((v, i) => v + poolSeries[i]);
-        }
-        if (Array.isArray(sol.precisePowerLog)) {
-          sol.precisePowerLog = sol.precisePowerLog.map(
-            (v, i) => v + poolAt(i),
-          );
-        }
-      }
     }
 
     return buildSudokuDecisionMatrix(merged, this.secondaryFuel?.id);

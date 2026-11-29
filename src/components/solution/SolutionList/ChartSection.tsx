@@ -13,7 +13,6 @@ export interface ChartSectionProps {
   setPreciseValues: React.Dispatch<React.SetStateAction<boolean>>;
   hideHoverDetails: boolean;
   setHideHoverDetails: React.Dispatch<React.SetStateAction<boolean>>;
-  poolSegments?: import("../SolutionChart").PoolSegments;
 }
 
 export default function ChartSection({
@@ -24,7 +23,6 @@ export default function ChartSection({
   setPreciseValues,
   hideHoverDetails,
   setHideHoverDetails,
-  poolSegments,
 }: ChartSectionProps) {
   const { t } = useI18n();
   const chartHeaderRef = useRef<HTMLDivElement>(null);
@@ -109,7 +107,6 @@ export default function ChartSection({
         </div>
       </div>
       <SolutionChart
-        poolSegments={poolSegments}
         solution={solution}
         targetPower={targetPower}
         minBatteryThreshold={minBatteryThreshold}

@@ -1,13 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { CalcParams, SolutionResult } from "../../types/calc";
 import type { DecisionMatrixGrid, MatrixSelection } from "../../types/matrix";
 import { MIN_BATTERY_CUTOFF } from "../../types/matrix";
 import type { PowerGridProfile } from "../../types/profile";
-import { resolveFuel } from "../../utils/constants";
 import { findSelectionForSolution } from "../../utils/decisionMatrix";
 import type { DiagnosisResult } from "../../utils/failureDiagnose";
-import { poolPowerForRate } from "../../utils/oscBudget";
 import CollapsibleSection from "../ui/CollapsibleSection";
 import FloatingPanel from "../ui/FloatingPanel";
 import Icon from "../ui/Icon";
@@ -185,35 +183,6 @@ export default function SolutionList({
     if (centered) setPickerRecenter((n) => n + 1);
   };
 
-  /** 自定义震荡热能池：满速带恒功率 + 余量震荡方波，供图表画折线 */
-  const poolSegments = useMemo(() => {
-    const segments: Array<{
-      constant: number;
-      remainderWatt: number;
-      cycle: number;
-      onDuration: number;
-    }> = [];
-    for (const pool of params.oscPools ?? []) {
-      if (!pool || pool.enabled === false) continue;
-      if (!pool.fuelId || pool.fuelId === "none") continue;
-      const fuel = resolveFuel(pool.fuelId);
-      const perMin = Number(pool.maxPerMin) || 0;
-      if (!fuel || !(perMin > 0)) continue;
-      const rated = poolPowerForRate(fuel, perMin, {
-        deviceLimit: pool.deviceLimit,
-      });
-      const cycle =
-        rated.remainderDenominator != null ? 2 * rated.remainderDenominator : 0;
-      segments.push({
-        constant: rated.bands.watt,
-        remainderWatt: rated.remainderWatt,
-        cycle,
-        onDuration: cycle > 0 ? Math.min(fuel.burnTime, cycle) : 0,
-      });
-    }
-    return segments;
-  }, [params.oscPools]);
-
   const handleSelectCell = (
     _row: number,
     _col: number,
@@ -362,7 +331,6 @@ export default function SolutionList({
                   setPreciseValues={setPreciseValues}
                   hideHoverDetails={hideHoverDetails}
                   setHideHoverDetails={setHideHoverDetails}
-                  poolSegments={poolSegments}
                 />
               </CollapsibleSection>
             </div>

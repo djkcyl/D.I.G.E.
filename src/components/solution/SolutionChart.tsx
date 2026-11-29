@@ -58,19 +58,6 @@ const TARGET_SECONDS_PER_POINT = 4;
 const MAX_CHART_POINTS = 1000;
 const MIN_VISIBLE_SECONDS = TARGET_SECONDS_PER_POINT * 20;
 
-export interface PoolSegment {
-  /** 满速带恒定功率 */
-  constant: number;
-  /** 余量震荡支路功率（燃烧时） */
-  remainderWatt: number;
-  /** 震荡周期（秒） */
-  cycle: number;
-  /** 每个周期内的燃烧时长（秒） */
-  onDuration: number;
-}
-
-export type PoolSegments = PoolSegment[];
-
 export interface SolutionChartProps {
   solution?: {
     batteryLog?: number[];
@@ -87,8 +74,6 @@ export interface SolutionChartProps {
   batteryCapacity?: number;
   hideHoverDetails?: boolean;
   preciseValues?: boolean;
-  /** 自定义震荡热能池的分段功率：常驻部分恒定，震荡部分按周期起伏 */
-  poolSegments?: PoolSegments;
 }
 
 export default function SolutionChart({
@@ -98,7 +83,6 @@ export default function SolutionChart({
   batteryCapacity,
   hideHoverDetails = false,
   preciseValues = false,
-  poolSegments,
 }: SolutionChartProps) {
   const { t } = useI18n();
   const { isLight } = useTheme();
@@ -163,13 +147,8 @@ export default function SolutionChart({
     const rawBurnStateData = burnStateData;
     const rawPointCount = rawBatteryData.length;
     const rawPeriod = Math.max(0, solution?.period ?? 0);
-    const usingPreciseSource =
-      preciseValues && Array.isArray(solution?.preciseBatteryLog);
-    const rawSecondsPerPoint = usingPreciseSource
-      ? 1
-      : rawPeriod > 0 && rawPointCount > 1
-        ? rawPeriod / (rawPointCount - 1)
-        : 1;
+    const rawSecondsPerPoint =
+      rawPeriod > 0 && rawPointCount > 1 ? rawPeriod / (rawPointCount - 1) : 1;
 
     let secondsPerPoint = rawSecondsPerPoint;
 
@@ -339,24 +318,7 @@ export default function SolutionChart({
     minBatteryThresholdValue === null
       ? t("minBatteryPercent")
       : `${t("minBatteryPercent")} (${minBatteryThresholdValue.toFixed(0)}%)`;
-  const poolTotalWatt =
-    poolSegments?.reduce(
-      (sum, seg) => sum + seg.constant + seg.remainderWatt,
-      0,
-    ) ?? 0;
-  const poolWattAt = useCallback(
-    (seconds: number) => {
-      if (!poolSegments || poolSegments.length === 0) return 0;
-      return poolSegments.reduce((sum, seg) => {
-        const on =
-          seg.cycle > 0 && seconds % seg.cycle < seg.onDuration
-            ? seg.remainderWatt
-            : 0;
-        return sum + seg.constant + on;
-      }, 0);
-    },
-    [poolSegments],
-  );
+  const hasPoolPower = poolData.some((value) => value > 0);
   const powerLineColor = isLight ? "#D97706" : "#d4ff00";
   const poolLineColor = isLight ? "#B45309" : "#ffd60a";
   const batteryLineColor = isLight ? "#0891B2" : "#4ecdc4";
@@ -400,13 +362,13 @@ export default function SolutionChart({
           tension: 0.1,
           yAxisID: "y",
         },
-        ...(poolTotalWatt > 0
+        ...(hasPoolPower
           ? [
               {
                 label: t("oscPoolPowerLine"),
                 data: xValues.map((x, i) => ({
                   x,
-                  y: poolData[i] ?? poolWattAt(i * secondsPerPoint),
+                  y: poolData[i] ?? 0,
                 })),
                 borderColor: poolLineColor,
                 borderWidth: 1.2,
@@ -467,10 +429,8 @@ export default function SolutionChart({
       burnStateDatasets,
       powerLineColor,
       powerFillColor,
-      poolTotalWatt,
-      poolWattAt,
+      hasPoolPower,
       poolData,
-      secondsPerPoint,
       poolLineColor,
       xValues,
       targetLineColor,

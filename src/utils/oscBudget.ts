@@ -386,6 +386,8 @@ export function bandPlanFor(
 }
 
 export interface PoolRatePower {
+  /** 完整池配置是否满足设备预算 */
+  feasible: boolean;
   /** 总功率：满速带 + 余量震荡 */
   watt: number;
   /** 满速带明细 */
@@ -421,18 +423,28 @@ export function poolPowerForRate(
   } = {},
 ): PoolRatePower {
   const fullRate = Math.max(fullSpeedPerMinute(fuel), 1e-9);
-  const limit = Math.max(0, Number(maxPerMin) || 0);
+  const limit = Number.isFinite(maxPerMin) ? Math.max(0, maxPerMin) : 0;
+  const deviceLimit = Math.max(0, options.deviceLimit ?? DEFAULT_DEVICE_LIMIT);
   const generators = Math.floor(limit / fullRate + 1e-9);
-  const remainderPerMin = Math.max(0, limit - generators * fullRate);
+  const requestedRemainder = Math.max(0, limit - generators * fullRate);
   const bands = bandPlanFor(fuel, generators);
 
+  let remainderPerMin = 0;
   let remainderWatt = 0;
   let remainderDenominator: number | null = null;
   let remainderDeviceCost = 0;
-  if (remainderPerMin > 1e-9) {
-    const wished = perMinuteToWatt(fuel, remainderPerMin);
-    const matched = matchDenominator(fuel, wished, options);
+  if (requestedRemainder > 1e-9 && bands.deviceCost <= deviceLimit) {
+    const wished = perMinuteToWatt(fuel, requestedRemainder);
+    const matched = matchDenominator(fuel, wished, {
+      ...options,
+      deviceLimit: deviceLimit - bands.deviceCost,
+      mode: "down",
+    });
     if (matched) {
+      remainderPerMin = Math.min(
+        fullRate,
+        branchItemsPerMinute(matched.denominator, options.beltPerMinute),
+      );
       remainderWatt = matched.watt;
       remainderDenominator = matched.denominator;
       remainderDeviceCost =
@@ -441,6 +453,9 @@ export function poolPowerForRate(
   }
 
   return {
+    feasible:
+      bands.deviceCost <= deviceLimit &&
+      (requestedRemainder <= 1e-9 || remainderDenominator !== null),
     watt: bands.watt + remainderWatt,
     bands,
     remainderPerMin,

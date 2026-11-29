@@ -3,6 +3,7 @@
  */
 import type { CalcParams } from "../types/calc";
 import { CONSTANTS, resolveFuel } from "./constants";
+import { DEFAULT_DEVICE_LIMIT, poolPowerForRate } from "./oscBudget";
 
 export interface DiagnosisResult {
   primaryHint: string;
@@ -94,6 +95,20 @@ export function diagnoseNoSolution(
   params: CalcParams,
   t: TranslateFn,
 ): DiagnosisResult {
+  let poolDevices = 0;
+  for (const pool of params.oscPools ?? []) {
+    if (pool.enabled === false || !pool.maxPerMin || pool.fuelId === "none")
+      continue;
+    const fuel = resolveFuel(pool.fuelId, params.fuelOverrides);
+    if (!fuel) continue;
+    const plan = poolPowerForRate(fuel, pool.maxPerMin, {
+      deviceLimit: pool.deviceLimit,
+    });
+    poolDevices += plan.deviceCost;
+    if (!plan.feasible || poolDevices > DEFAULT_DEVICE_LIMIT) {
+      return { primaryHint: t("oscPoolInvalidBudget"), secondaryHints: [] };
+    }
+  }
   const maxBranches = 4;
   const basePower = estimateBasePower(params);
   const gapPower = Math.max(0, params.targetPower - basePower);

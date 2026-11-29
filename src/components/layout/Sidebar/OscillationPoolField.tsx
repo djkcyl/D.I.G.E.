@@ -53,7 +53,7 @@ export default function OscillationPoolField({
 
   const fuel =
     active?.fuelId && active.fuelId !== "none"
-      ? resolveFuel(active.fuelId)
+      ? resolveFuel(active.fuelId, params.fuelOverrides)
       : undefined;
   const getFuelName = (item: { name?: Fuel["name"] } | undefined) =>
     item?.name?.[locale] || item?.name?.en || "";
@@ -102,7 +102,10 @@ export default function OscillationPoolField({
       (sum, line) => sum + Math.max(0, Number(line.count) || 0) * fullSpeed,
       0,
     );
-    return basePerMin + maxPerMin;
+    return (
+      basePerMin +
+      (rated ? rated.bands.generators * fullSpeed + rated.remainderPerMin : 0)
+    );
   })();
 
   const commit = (next: typeof pools) => {
@@ -338,6 +341,11 @@ export default function OscillationPoolField({
                 />
                 {rated ? (
                   <div className="space-y-0.5 text-xs text-endfield-text/70">
+                    {!rated.feasible && (
+                      <p className="text-red-400">
+                        {t("oscPoolInvalidBudget")}
+                      </p>
+                    )}
                     <div className="flex justify-between">
                       <span>{t("oscPoolDerived")}</span>
                       <span className="text-endfield-text-light">

@@ -1,3 +1,4 @@
+import { GAME_CONFIG } from "../../../config/game";
 import { useI18n } from "../../../i18n";
 import type { CalcParams, ManualBaseLine } from "../../../types/calc";
 import type { Fuel } from "../../../utils/constants";
@@ -124,6 +125,14 @@ export default function BasePowerBuilder({
           </button>
         </div>
 
+        {lines.length > GAME_CONFIG.share.baseSlots && (
+          <p className="text-xs text-endfield-yellow">
+            {t("baseShareSlotLimit", {
+              total: lines.length,
+              max: GAME_CONFIG.share.baseSlots,
+            })}
+          </p>
+        )}
         {lines.length === 0 ? (
           <p className="text-xs text-endfield-text/50">
             {t("manualBaseLinesEmpty")}

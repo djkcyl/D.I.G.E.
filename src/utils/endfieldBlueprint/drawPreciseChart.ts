@@ -132,7 +132,11 @@ export async function buildPreciseChartPngBlob(
   ctx.fillStyle = PRECISE_CHART_STYLE.background;
   ctx.fillRect(0, 0, width, height);
 
-  const xValues = batteryLog.map((_, i) => i);
+  const step =
+    solution && solution.period > 0 && batteryLog.length > 1
+      ? solution.period / (batteryLog.length - 1)
+      : 1;
+  const xValues = batteryLog.map((_, i) => i * step);
   const batteryPercent = batteryLog.map((value) => {
     const ratio = batteryCapacity > 0 ? (value / batteryCapacity) * 100 : 0;
     return Math.min(100, Math.max(0, ratio));
