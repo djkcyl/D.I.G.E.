@@ -79,9 +79,29 @@
   "changelog": {
     "sections": [
       {
+        "version": "v1.12.2",
+        "title": "v1.12.2 Yang baru",
+        "defaultOpen": true,
+        "items": [
+          "Peningkatan penyimpanan draf kolam osilasi, penjelasan penyebab tidak adanya solusi, dan tampilan ujung grafik beberapa hari yang lebih baik."
+        ]
+      },
+      {
+        "version": "v1.12.1",
+        "title": "Yang baru di v1.12.1",
+        "defaultOpen": false,
+        "items": [
+          "Di perangkat seluler, papan keputusan dan arsip tetap di atas saat menggulir, dengan daya dan baterai ditampilkan lengkap di baris kedua.",
+          "Papan keputusan seluler dapat digeser lewat judul tanpa menutupi halaman sekitar, yang tetap dapat digulir.",
+          "Ditambahkan tombol untuk memusatkan kembali papan keputusan yang digeser.",
+          "Jika umpan pool kustom melebihi kecepatan penuh satu generator, umpan dipecah menjadi beberapa generator penuh dan sisa, lalu rinciannya ditampilkan.",
+          "Jika perhitungan gagal, kemungkinan penyebab ditampilkan lebih dulu beserta detail teknis yang dapat disalin."
+        ]
+      },
+      {
         "version": "v1.12.0",
         "title": "Yang baru di v1.12.0",
-        "defaultOpen": true,
+        "defaultOpen": false,
         "items": [
           "Dukungan game 1.7: menambahkan Baterai KT Wuling (6400W / 40s) sebagai bahan bakar utama atau sekunder.",
           "Repositori, pelacak masalah, dan metadata situs kini terpusat dalam satu konfigurasi agar mudah dipelihara.",
@@ -190,7 +210,8 @@
           "Pemilih bahasa kini menampilkan nama asli dan terjemahan",
           "Menyesuaikan nama bahan bakar/baterai/fasilitas agar sesuai dengan istilah resmi dalam game",
           "Memperbaiki masalah tampilan saat mengganti solusi"
-        ]
+        ],
+        "defaultOpen": false
       },
       {
         "version": "v1.5.0",
@@ -198,7 +219,8 @@
         "items": [
           "Menambahkan pilihan sumber input: Gudang / Mesin Pengemasan (10 dtk/item)",
           "Mode Packer kini menampilkan peringatan input"
-        ]
+        ],
+        "defaultOpen": false
       },
       {
         "version": "v1.4.0",
@@ -207,7 +229,8 @@
           "Meningkatkan akurasi grafik siklus agar lebih selaras dengan siklus pembakaran",
           "Dataset besar akan disederhanakan secara otomatis; aktifkan \"Nilai Presisi\" untuk melihat detail penuh",
           "Informasi hover kini menampilkan waktu"
-        ]
+        ],
+        "defaultOpen": false
       },
       {
         "version": "v1.3.0",
@@ -217,7 +240,8 @@
           "Grafik mendukung zoom dengan roda mouse, geser, cubit, dan pan di mobile",
           "Menambahkan garis status pembakaran baterai per cabang",
           "Bagian grafik siklus, konsumsi bahan bakar, dan diagram dapat diciutkan"
-        ]
+        ],
+        "defaultOpen": false
       }
     ]
   }

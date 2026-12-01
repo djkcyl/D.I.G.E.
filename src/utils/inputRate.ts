@@ -10,6 +10,7 @@ import { deviceCostOfDenominator } from "./oscBudget";
 
 /** 游戏物品准入口限速档位（个/分钟） */
 export const GAME_LIMIT_STEPS = [0, 6, 12, 18, 24, 30] as const;
+export type GameLimitStep = (typeof GAME_LIMIT_STEPS)[number];
 
 /**
  * 限速器比例系数 k ∈ {1,2,3,4,5}：
@@ -18,6 +19,7 @@ export const GAME_LIMIT_STEPS = [0, 6, 12, 18, 24, 30] as const;
  *   例：k=1 → 6/min → 1/5（不是 1/6）
  */
 export const LIMITER_K_VALUES = [1, 2, 3, 4, 5] as const;
+export type LimiterK = (typeof LIMITER_K_VALUES)[number];
 
 export interface EffectiveInput {
   /** 个/s */
@@ -123,6 +125,41 @@ export function getBeltThroughput(inputInterval: number): number {
     return 0;
   }
   return 1 / inputInterval;
+}
+
+/**
+ * 分支**平均**到达间隔（s）。优先用 branchInterval；缺字段时按「该支路有效母带平均间隔 × localD」兜底：
+ *   限流分支 = (60 / limiterSpeed) × localD；不限速分支 = unlimitedInterval × localD。
+ * ⚠ 不能用 unlimitedInterval × localD 兜底限流分支（间隔被算短 5/k 倍，燃料速率被高估 5/k 倍）。
+ * 缺 localDenominator、或限流分支缺 limiterSpeed 时直接抛错，不再拿等效分母 D 猜。
+ */
+export function resolveMeanBranchInterval(
+  branch: {
+    branchInterval?: number;
+    localDenominator?: number;
+    limiterSpeed?: number | null;
+    requiresLimiter?: boolean;
+  },
+  unlimitedInterval: number,
+): number {
+  const bi = branch.branchInterval;
+  if (bi != null && Number.isFinite(bi) && bi > 0) return bi;
+  const localD = branch.localDenominator;
+  if (!(localD != null && Number.isFinite(localD) && localD >= 1)) {
+    throw new Error(
+      `branch 缺 branchInterval 且缺 localDenominator（limiterSpeed=${String(branch.limiterSpeed)}），无法求平均间隔`,
+    );
+  }
+  if (branch.requiresLimiter || branch.limiterSpeed != null) {
+    const ls = Number(branch.limiterSpeed);
+    if (!(ls > 0) || !Number.isFinite(ls)) {
+      throw new Error(
+        `限流分支缺合法 limiterSpeed（localD=${localD}），无法求平均间隔`,
+      );
+    }
+    return (60 / ls) * localD;
+  }
+  return unlimitedInterval * localD;
 }
 
 function buildDescription(
@@ -425,6 +462,13 @@ export function branchArrivalTimes(
 }
 
 /**
+ * 放行窗口起点对齐方式（已确认）：'per-gate' —— 每个准入口各自计时，
+ * 第一个格位就是该支路的相位起点；phaseOffsetCells 只做整体平移。
+ */
+export type GateWindowAlign = "per-gate";
+export const GATE_WINDOW_ALIGN: GateWindowAlign = "per-gate";
+
+/**
  * 限速支路的最大到达间隔（s），闭式解。
  * 推导：第 p 个放行物品位于第 ⌊p/n⌋ 个周期的第 (p mod n) 格；支路取 p → p+L，
  *   L = qn + s。若 (p mod n)+s < n，间隔 5q+s 格；否则跨一次空档，间隔 5(q+1)+s−n 格。
@@ -446,4 +490,29 @@ export function branchMaxInterval(
   const s = L % n;
   if (s === 0) return mean;
   return mean + (slotInterval * (GATE_CYCLE_SLOTS - n) * (n - s)) / n;
+}
+
+/**
+ * 校验用：直接从 branchArrivalTimes 数出最大间隔（取两个完整周期的稳态差分）。
+ * 应与 branchMaxInterval(k, ∏splitPath) 相等，供单测对拍。
+ */
+export function branchMaxIntervalFromArrivals(
+  k: number,
+  splitPath: SplitPath,
+  phaseSlots: number = 0,
+  slotInterval: number = CONSTANTS.BELT_INTERVAL,
+): number {
+  const period = branchGatePeriodSlots(k, splitPath);
+  if (!Number.isFinite(period)) return Number.POSITIVE_INFINITY;
+  const duration = (3 * period + GATE_CYCLE_SLOTS) * slotInterval;
+  const t = branchArrivalTimes(
+    k,
+    splitPath,
+    phaseSlots,
+    duration,
+    slotInterval,
+  );
+  let max = 0;
+  for (let i = 1; i < t.length; i += 1) max = Math.max(max, t[i] - t[i - 1]);
+  return max;
 }
