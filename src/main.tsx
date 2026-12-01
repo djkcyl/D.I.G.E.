@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { APP_VERSION } from "./config/version";
 import "./index.css";
 import * as Sentry from "@sentry/react";
 import { clarity } from "react-microsoft-clarity";
@@ -18,7 +19,7 @@ if (sentryDsn) {
   Sentry.init({
     dsn: sentryDsn,
     environment: import.meta.env.MODE,
-    release: __APP_VERSION__,
+    release: APP_VERSION,
     integrations: [
       Sentry.replayIntegration({
         maskAllText: false,

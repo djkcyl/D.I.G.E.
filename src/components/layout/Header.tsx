@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { SITE_CONFIG } from "../../config/site";
+import { APP_VERSION } from "../../config/version";
 import { useI18n } from "../../i18n";
 import { useTheme } from "../../utils/useTheme";
 import { hasUnreadAnnouncementOrChangelog } from "../modals/Announcement";
@@ -429,7 +430,7 @@ export default function Header({
               title={t("changelog")}
               aria-label={t("changelog")}
             >
-              v{__APP_VERSION__}
+              v{APP_VERSION}
             </button>
           </div>
           <p className="hidden md:block text-sm text-endfield-text tracking-wider mt-0.5">

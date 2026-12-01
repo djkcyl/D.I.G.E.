@@ -13,6 +13,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Line } from "react-chartjs-2";
 import { useI18n } from "../../i18n";
+import {
+  buildChartWindow,
+  type ChartDisplayMode,
+  type ChartTimeWindowSeconds,
+} from "../../utils/chartWindow";
 import { formatTime } from "../../utils/constants";
 import {
   type PoolSegments,
@@ -62,7 +67,6 @@ ChartJS.register(
 const fontFamily = "Frex Sans GB VF";
 const TARGET_SECONDS_PER_POINT = 4;
 const MAX_CHART_POINTS = 1000;
-const MIN_VISIBLE_SECONDS = TARGET_SECONDS_PER_POINT * 20;
 
 export type {
   PoolSegment,
@@ -89,6 +93,10 @@ export interface SolutionChartProps {
   preciseValues?: boolean;
   /** 自定义震荡热能池的分段功率：常驻部分恒定，震荡部分按周期起伏 */
   poolSegments?: PoolSegments;
+  /** 周期展开（默认）或从 t=0 的时间窗口 */
+  displayMode?: ChartDisplayMode;
+  /** 时间档的窗口秒数；mode=cycle 时不使用 */
+  windowSeconds?: ChartTimeWindowSeconds;
 }
 
 export default function SolutionChart({
@@ -99,9 +107,12 @@ export default function SolutionChart({
   hideHoverDetails = false,
   preciseValues = false,
   poolSegments,
+  displayMode = "cycle",
+  windowSeconds = 600,
 }: SolutionChartProps) {
   const { t } = useI18n();
   const { isLight } = useTheme();
+  const sourcePeriod = solution?.period ?? 0;
   const chartRef = useRef<React.ComponentRef<typeof Line> | null>(null);
   const interactionRef = useRef({
     dragging: false,
@@ -114,16 +125,7 @@ export default function SolutionChart({
     isCustom: false,
   });
 
-  const {
-    batteryData,
-    powerData,
-    poolData,
-    burnStateData,
-    xValues,
-    secondsPerPoint,
-    maxX,
-    minVisibleSpanPoints,
-  } = useMemo(() => {
+  const source = useMemo(() => {
     const sourceBatteryLog = preciseValues
       ? solution?.preciseBatteryLog || solution?.batteryLog
       : solution?.batteryLog;
@@ -235,35 +237,42 @@ export default function SolutionChart({
       secondsPerPoint *= compactStep;
     }
 
-    const pointCount = batteryData.length;
-    const maxX = Math.max(0, pointCount - 1);
-    const maxVisibleSeconds = Math.max(0, maxX * secondsPerPoint);
-    const minVisibleSeconds = Math.min(
-      MIN_VISIBLE_SECONDS,
-      maxVisibleSeconds || MIN_VISIBLE_SECONDS,
-    );
-    const minVisibleSpanPoints =
-      secondsPerPoint > 0
-        ? Math.min(maxX + 1, minVisibleSeconds / secondsPerPoint)
-        : Math.min(20, maxX + 1);
-    const xValues = batteryData.map((_, i) => i);
-
     return {
-      batteryData,
-      powerData,
-      poolData,
-      burnStateData,
-      xValues,
+      battery: batteryData,
+      power: powerData,
+      ...(poolData.length > 0 ? { pool: poolData } : {}),
+      burn: burnStateData,
+      period: rawPeriod,
       secondsPerPoint,
-      maxX,
-      minVisibleSpanPoints,
     };
   }, [solution, preciseValues]);
 
+  const {
+    batteryData,
+    powerData,
+    poolData,
+    burnStateData,
+    xValues,
+    secondsPerPoint,
+    maxX,
+    minVisibleSpanPoints,
+    timeOffsetSeconds,
+  } = useMemo(
+    () => buildChartWindow(source, displayMode, windowSeconds),
+    [source, displayMode, windowSeconds],
+  );
+
   const hasData = !!(solution && batteryData.length > 0);
   const toSeconds = useCallback(
-    (value: number) => value * secondsPerPoint,
-    [secondsPerPoint],
+    (value: number) => timeOffsetSeconds + value * secondsPerPoint,
+    [secondsPerPoint, timeOffsetSeconds],
+  );
+  const formatChartTime = useCallback(
+    (seconds: number) =>
+      displayMode === "cycle" && seconds < 0
+        ? `-${formatTime(Math.abs(seconds))}`
+        : formatTime(Math.max(0, seconds)),
+    [displayMode],
   );
   const toIndex = useCallback(
     (value: number) => (secondsPerPoint > 0 ? value / secondsPerPoint : 0),
@@ -396,7 +405,7 @@ export default function SolutionChart({
                 label: t("oscPoolPowerLine"),
                 data: xValues.map((x, i) => ({
                   x,
-                  y: poolData[i] ?? poolWattAt(i * secondsPerPoint),
+                  y: poolData?.[i] ?? poolWattAt(toSeconds(i)),
                 })),
                 borderColor: poolLineColor,
                 borderWidth: 1.2,
@@ -460,7 +469,7 @@ export default function SolutionChart({
       poolTotalWatt,
       poolWattAt,
       poolData,
-      secondsPerPoint,
+      toSeconds,
       poolLineColor,
       xValues,
       targetLineColor,
@@ -511,7 +520,7 @@ export default function SolutionChart({
               if (!items || items.length === 0) return "";
               const first = items[0] as { parsed?: { x?: number | null } };
               const x = Number(first?.parsed?.x ?? 0);
-              return formatTime(Math.max(0, x * secondsPerPoint));
+              return formatChartTime(toSeconds(x));
             }) as (this: unknown, items: unknown[]) => string,
             label: ((context: {
               dataset: { label?: string; yAxisID?: string };
@@ -544,7 +553,7 @@ export default function SolutionChart({
             font: { family: fontFamily, size: 11 },
             maxTicksLimit: 6,
             callback: (value: string | number) =>
-              formatTime(Math.max(0, Number(value) * secondsPerPoint)),
+              formatChartTime(toSeconds(Number(value))),
           },
         },
         y: {
@@ -601,7 +610,8 @@ export default function SolutionChart({
   }, [
     isLight,
     hideHoverDetails,
-    secondsPerPoint,
+    toSeconds,
+    formatChartTime,
     t,
     renderRange.min,
     renderRange.max,
@@ -609,6 +619,21 @@ export default function SolutionChart({
     powerLineColor,
     batteryLineColor,
   ]);
+
+  const viewResetKey = useMemo(
+    () => ({ mode: displayMode, windowSeconds, period: sourcePeriod }),
+    [displayMode, windowSeconds, sourcePeriod],
+  );
+
+  const previousViewKeyRef = useRef(viewResetKey);
+
+  // 只有模式、窗口或周期改变时才复位缩放；精确值与主题切换保留用户选择。
+  useEffect(() => {
+    if (previousViewKeyRef.current !== viewResetKey) {
+      previousViewKeyRef.current = viewResetKey;
+      zoomRangeRef.current.isCustom = false;
+    }
+  }, [viewResetKey]);
 
   useEffect(() => {
     const chart = chartRef.current;

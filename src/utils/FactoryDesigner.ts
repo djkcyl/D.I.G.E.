@@ -5,6 +5,7 @@ import type {
   FactoryRegion,
   ManualBaseLine,
   OscillatingBranch,
+  PoolFeedSplitInfo,
   SolutionResult,
   UnifiedFuelBOMItem,
 } from "../types/calc";
@@ -13,6 +14,7 @@ import {
   SEARCH_MAX_WASTE,
   type SudokuDecisionMatrix,
 } from "../types/matrix";
+import { buildCandidateSignature } from "./candidateSignature";
 import type { Fuel } from "./constants";
 import {
   CONSTANTS,
@@ -29,8 +31,10 @@ import {
   branchArrivalTimes,
   branchGatePeriodSlots,
   buildBranchLimiterOptions,
+  GATE_CYCLE_SLOTS,
   getBeltThroughput,
   getEffectiveInput,
+  resolveMeanBranchInterval,
   splitPathOfDenominator,
 } from "./inputRate";
 import {
@@ -38,6 +42,7 @@ import {
   normalizeDeviceLimit,
   poolPowerForRate,
 } from "./oscBudget";
+import { splitPoolFeed } from "./poolFeedSplit";
 import {
   isFuelLimiterSupported,
   normalizeFactoryRegion,
@@ -53,6 +58,12 @@ const WARMUP_CYCLES = 2;
  * when sparse high-power fuels yield enormous multi-branch LCMs (EDGE-01).
  */
 const MAX_SIMULATION_DURATION = GAME_CONFIG.solver.maxSimulationDuration;
+/**
+ * 电量积分安全裕量（W）：每秒从供给中额外扣除，用来吸收脉冲起止取整造成的积分误差。
+ * 过渡期曾为 10W；simulateCycle 已改为按真实重叠时长的精确分数积分，裕量设为 0。
+ * 保留常量与接入点，便于以后需要时重新打开。
+ */
+export const POWER_INTEGRATION_MARGIN_W = 0;
 
 /**
  * Theory-stage prune: single-branch feed interval above this (seconds) cannot
@@ -62,6 +73,17 @@ const MAX_BRANCH_INTERVAL = GAME_CONFIG.solver.maxBranchInterval;
 
 /** Absolute ceiling on timeline sample count (seconds of sim wall-clock). */
 const MAX_TIMELINE_SAMPLES = 4000;
+
+/**
+ * 带自定义震荡池时的周期上限（s）。
+ * 池余量分支间隔 = 2×分母（如 1/64 → 128s），与系统分支（如 1/45 → 90s）
+ * 常常近乎互质，LCM 轻易超过 1200s（lcm(90,128)=5760）。旧上限会把这些
+ * 本来可行的格子全部判成 period_too_long，3×3 决策盘只剩个别格子。
+ */
+const MAX_POOL_SIMULATION_DURATION = 7200;
+
+/** 池长周期的时间线上限：1 个预热周期 + 1 个检查周期 + 相位偏移余量 */
+const MAX_POOL_TIMELINE_SAMPLES = MAX_POOL_SIMULATION_DURATION * 2 + 600;
 
 const PART_FACE = {
   UP: "UP",
@@ -184,8 +206,9 @@ interface OscillatingSolutionInput {
   burnStateLog: number[][];
   preciseBatteryLog: number[];
   precisePowerLog: number[];
-  poolPowerLog?: number[];
   preciseBurnStateLog: number[][];
+  /** 每个日志点代表的秒数（来自仿真 sampleStep） */
+  logSecondsPerPoint?: number;
 }
 
 interface BuildSolutionOutputParams {
@@ -221,6 +244,8 @@ function buildUnifiedBOM(
     branchInterval?: number;
     localDenominator?: number;
     denominator?: number;
+    limiterSpeed?: number | null;
+    requiresLimiter?: boolean;
   }> | null,
   /** 母带间隔，用于 branchInterval fallback */
   inputIntervalForBom: number = 2,
@@ -260,11 +285,8 @@ function buildUnifiedBOM(
     for (const branch of oscBranches) {
       const fid = branch.fuelId || oscFuel?.id;
       if (!fid) continue;
-      let bi = branch.branchInterval;
-      if (!(bi != null && Number.isFinite(bi) && bi > 0)) {
-        const d = branch.localDenominator ?? branch.denominator ?? 1;
-        bi = inputIntervalForBom * d;
-      }
+      // 缺 branchInterval 时按支路有效母带间隔 × localD 兜底（限流分支用 60/limiterSpeed），缺字段抛错
+      const bi = resolveMeanBranchInterval(branch, inputIntervalForBom);
       if (bi === Infinity || bi <= 0 || !Number.isFinite(bi)) continue;
       const ratePerSec = 1 / bi;
       oscRateByFuel.set(fid, (oscRateByFuel.get(fid) || 0) + ratePerSec);
@@ -482,8 +504,8 @@ function buildSolutionOutput({
     burnStateLog: solution.burnStateLog,
     preciseBatteryLog: solution.preciseBatteryLog,
     precisePowerLog: solution.precisePowerLog,
-    poolPowerLog: solution.poolPowerLog,
     preciseBurnStateLog: solution.preciseBurnStateLog,
+    logSecondsPerPoint: solution.logSecondsPerPoint,
     fuelConsumption: {
       base: {
         fuel: primaryFuel,
@@ -517,20 +539,7 @@ function normalizePhaseOffsetCells(value: unknown): number {
   );
 }
 
-interface SimulationBranch {
-  requiresLimiter?: boolean;
-  limiterSpeed?: number | null;
-  denominator: number;
-  phaseOffsetCells?: number;
-  branchInterval?: number;
-  localDenominator?: number;
-  baseInterval?: number;
-  fuel?: Fuel;
-}
-
 interface SimulatorParams {
-  poolBranches?: SimulationBranch[];
-  poolBasePower?: number;
   targetPower: number;
   minBatteryPercent: number;
   batteryCapacity: number;
@@ -550,8 +559,9 @@ interface SimulateCycleSuccess {
   burnStateLog: number[][];
   preciseBatteryLog: number[];
   precisePowerLog: number[];
-  poolPowerLog?: number[];
   preciseBurnStateLog: number[][];
+  /** 每个日志点代表的秒数 = sampleStep（period < 2000 时为 1，否则 ceil(period/500)） */
+  logSecondsPerPoint: number;
 }
 
 interface SimulateCycleFailure {
@@ -567,8 +577,6 @@ interface SimulateCycleFailure {
 type SimulateCycleResult = SimulateCycleSuccess | SimulateCycleFailure;
 
 class PowerCycleSimulator {
-  poolBranches: SimulationBranch[];
-  poolBasePower: number;
   targetPower: number;
   minBatteryPercent: number;
   batteryCapacity: number;
@@ -579,11 +587,7 @@ class PowerCycleSimulator {
     minBatteryPercent,
     batteryCapacity,
     inputInterval,
-    poolBranches = [],
-    poolBasePower = 0,
   }: SimulatorParams) {
-    this.poolBranches = poolBranches;
-    this.poolBasePower = poolBasePower;
     this.targetPower = targetPower;
     this.minBatteryPercent = minBatteryPercent;
     this.batteryCapacity = batteryCapacity;
@@ -616,28 +620,32 @@ class PowerCycleSimulator {
 
   _getCyclePeriodFromIntervals(
     intervals: number[],
-    maxPeriod: number = MAX_SIMULATION_DURATION,
+    maxPeriodSec: number = MAX_SIMULATION_DURATION,
   ): number {
     if (intervals.length === 0) {
       return this.inputInterval;
     }
-    // Find a common rational unit, including 10/3-second limiter intervals.
-    let scale = 1;
-    while (
-      scale <= 1000 &&
-      intervals.some(
-        (iv) => Math.abs(iv * scale - Math.round(iv * scale)) > 1e-6,
-      )
-    )
-      scale += 1;
-    if (scale > 1000) return Infinity;
-    let period = 1;
-    for (const interval of intervals) {
-      if (!Number.isFinite(interval) || interval <= 0) return Infinity;
-      period = this._lcm(period, Math.round(interval * scale));
-      if (period / scale > maxPeriod) return Infinity;
+    // LCM in milliseconds to avoid float drift (e.g. 10/3 s)
+    const maxPeriodMs = maxPeriodSec * 1000;
+    const toMs = (sec: number) => {
+      if (!Number.isFinite(sec) || sec <= 0) return Number.POSITIVE_INFINITY;
+      return Math.max(1, Math.round(sec * 1000));
+    };
+    let periodMs = toMs(intervals[0]);
+    if (!Number.isFinite(periodMs) || periodMs > maxPeriodMs) {
+      return Number.POSITIVE_INFINITY;
     }
-    return period / scale;
+    for (let i = 1; i < intervals.length; i += 1) {
+      const next = toMs(intervals[i]);
+      if (!Number.isFinite(next) || next > maxPeriodMs) {
+        return Number.POSITIVE_INFINITY;
+      }
+      periodMs = this._lcm(periodMs, next);
+      if (!Number.isFinite(periodMs) || periodMs > maxPeriodMs) {
+        return Number.POSITIVE_INFINITY;
+      }
+    }
+    return periodMs / 1000;
   }
 
   _resolveBranchInterval(branch: {
@@ -664,216 +672,306 @@ class PowerCycleSimulator {
     return this.inputInterval * branch.denominator;
   }
 
+  /**
+   * 限速分支的准入口档位 k（1..4）；不限速 / 满速 / 无法识别返回 null（走均匀到达）。
+   * 依次取 limiterK、limiterSpeed/6，最后由 denominator = localD·5/k 反推。
+   */
+  _resolveLimiterK(branch: {
+    denominator: number;
+    localDenominator?: number;
+    requiresLimiter?: boolean;
+    limiterSpeed?: number | null;
+    limiterK?: number;
+  }): number | null {
+    if (!branch.requiresLimiter) return null;
+    let k = Number(branch.limiterK);
+    if (!(k > 0) && branch.limiterSpeed != null) {
+      k = Number(branch.limiterSpeed) / 6;
+    }
+    if (
+      !(k > 0) &&
+      branch.localDenominator != null &&
+      branch.localDenominator > 0 &&
+      branch.denominator > 0
+    ) {
+      k = (GATE_CYCLE_SLOTS * branch.localDenominator) / branch.denominator;
+    }
+    const n = Math.round(k);
+    if (
+      !Number.isFinite(k) ||
+      Math.abs(k - n) > 1e-6 ||
+      n < 1 ||
+      n >= GATE_CYCLE_SLOTS
+    ) {
+      return null;
+    }
+    return n;
+  }
+
+  /** 限速分支的分流树（2^a·3^b）；拿不到合法本地分母返回 null */
+  _resolveLimiterSplitPath(
+    branch: { denominator: number; localDenominator?: number },
+    k: number,
+  ): number[] | null {
+    const localD =
+      branch.localDenominator != null && branch.localDenominator > 0
+        ? branch.localDenominator
+        : Math.round((branch.denominator * k) / GATE_CYCLE_SLOTS);
+    return splitPathOfDenominator(localD);
+  }
+
   simulateCycle(
     baseConfig: { totalPower: number },
-    oscillatingBranches: SimulationBranch[],
+    oscillatingBranches: Array<{
+      denominator: number;
+      phaseOffsetCells?: number;
+      /** 平均间隔（s），仅均值用 */
+      branchInterval?: number;
+      /** 最大到达间隔（s），见 inputRate.branchMaxInterval；判据归 sim-builder */
+      maxBranchInterval?: number;
+      localDenominator?: number;
+      baseInterval?: number;
+      requiresLimiter?: boolean;
+      limiterSpeed?: number | null;
+      limiterK?: number;
+      fuel?: Fuel;
+    }>,
     fuel: Fuel,
+    options: { maxPeriod?: number } = {},
   ): SimulateCycleResult {
-    const branches = [...oscillatingBranches, ...this.poolBranches];
-    const systemCount = oscillatingBranches.length;
-    const constantPower = baseConfig.totalPower + this.poolBasePower;
-    const branchFuels = branches.map((b) => b.fuel ?? fuel);
-    const intervals = branches.map((b, i) =>
-      Math.max(this._resolveBranchInterval(b), branchFuels[i].burnTime),
+    const maxPeriod = options.maxPeriod ?? MAX_SIMULATION_DURATION;
+    const branchIntervals = oscillatingBranches.map((b) =>
+      this._resolveBranchInterval(b),
     );
-    if (
-      intervals.some(
-        (iv) => !Number.isFinite(iv) || iv <= 0 || iv > MAX_BRANCH_INTERVAL,
-      )
-    ) {
-      return { success: false, reason: "period_too_long" };
+    // Early prune: any branch with absurd feed interval → battery physics fail
+    for (const iv of branchIntervals) {
+      if (!Number.isFinite(iv) || iv <= 0 || iv > MAX_BRANCH_INTERVAL) {
+        return { success: false, reason: "period_too_long" };
+      }
     }
-    if (branches.length === 0) {
-      if (constantPower < this.targetPower)
-        return { success: false, reason: "battery_below_min" };
-      return {
-        success: true,
-        period: 0,
-        avgPower: constantPower,
-        waste: constantPower - this.targetPower,
-        variance: 0,
-        minBattery: this.batteryCapacity,
-        minBatteryPercent: 100,
-        batteryLog: [this.batteryCapacity, this.batteryCapacity],
-        powerLog: [constantPower, constantPower],
-        burnStateLog: [],
-        preciseBatteryLog: [this.batteryCapacity, this.batteryCapacity],
-        precisePowerLog: [constantPower, constantPower],
-        preciseBurnStateLog: [],
-        poolPowerLog: [this.poolBasePower, this.poolBasePower],
-      };
-    }
-    const limiterPaths = branches.map((b) =>
-      b.requiresLimiter && b.limiterSpeed
-        ? splitPathOfDenominator(b.localDenominator ?? 0)
-        : null,
-    );
-    const periods = branches.map((b, i) => {
-      const path = limiterPaths[i];
-      return path
-        ? branchGatePeriodSlots((b.limiterSpeed ?? 0) / 6, path) *
-            CONSTANTS.BELT_INTERVAL
-        : intervals[i];
+    // 限速分支（准入口 n-of-5 成串放行）：到达序列的真实周期是
+    // 5·lcm(D,n)/n 格 = 10s·lcm(D,n)/n，而不是均值间隔 10D/n；并把 10s 限流周期并入 LCM。
+    const limiterKs = oscillatingBranches.map((b) => this._resolveLimiterK(b));
+    const splitPaths = oscillatingBranches.map((b, i) => {
+      const k = limiterKs[i];
+      return k == null ? null : this._resolveLimiterSplitPath(b, k);
     });
-    const maxPeriod =
-      this.poolBranches.length > 0 ? 7200 : MAX_SIMULATION_DURATION;
-    const period = this._getCyclePeriodFromIntervals(periods, maxPeriod);
+    const periodIntervals = branchIntervals.map((iv, i) => {
+      const k = limiterKs[i];
+      const path = splitPaths[i];
+      return k == null || path == null
+        ? iv
+        : branchGatePeriodSlots(k, path) * CONSTANTS.BELT_INTERVAL;
+    });
+    if (splitPaths.some((p) => p != null)) {
+      periodIntervals.push(GATE_CYCLE_SLOTS * CONSTANTS.BELT_INTERVAL);
+    }
+    const period = this._getCyclePeriodFromIntervals(
+      periodIntervals,
+      maxPeriod,
+    );
     if (!Number.isFinite(period) || period <= 0 || period > maxPeriod) {
       return { success: false, reason: "period_too_long" };
     }
-    const phases = branches.map(
-      (b) =>
-        normalizePhaseOffsetCells(b.phaseOffsetCells) * CONSTANTS.BELT_INTERVAL,
-    );
-    const warmup = Math.max(
-      period * WARMUP_CYCLES,
-      Math.max(...phases) + period,
-    );
-    const duration = warmup + period;
-    if (
-      duration >
-      (this.poolBranches.length > 0
-        ? 3 * maxPeriod + 600
-        : MAX_TIMELINE_SAMPLES)
-    )
-      return { success: false, reason: "period_too_long" };
 
-    // Integrate at every burn boundary so fractional intervals preserve energy
-    // and battery minima between the evenly spaced chart samples are checked.
-    const events: Array<{
-      time: number;
-      branch?: number;
-      state?: number;
-      sample?: number;
-    }> = [{ time: 0 }, { time: warmup }, { time: duration }];
-    for (let i = 0; i < branches.length; i += 1) {
-      const branch = branches[i];
-      const path = limiterPaths[i];
-      const arrivals = path
-        ? branchArrivalTimes(
-            (branch.limiterSpeed ?? 0) / 6,
-            path,
-            0,
-            duration - phases[i] + 1e-7,
-          ).map((t) => t + phases[i])
-        : Array.from(
-            { length: Math.floor((duration - phases[i]) / intervals[i]) + 1 },
-            (_, j) => phases[i] + j * intervals[i],
-          );
-      let lastEnd = 0;
-      let started = 0;
-      const starts: number[] = [];
-      for (const arrival of arrivals) {
-        const begin = Math.max(arrival, lastEnd);
-        const end = begin + branchFuels[i].burnTime;
-        starts.push(begin);
-        while (started < starts.length && starts[started] <= arrival + 1e-8)
-          started += 1;
-        if (starts.length - started > POOL_INPUT_BUFFER)
-          return { success: false, reason: "pool_buffer_overflow" };
-        lastEnd = end;
-        if (begin <= duration)
-          events.push({
-            time: Math.round(begin * 1e9) / 1e9,
-            branch: i,
-            state: 1,
-          });
-        if (end <= duration)
-          events.push({
-            time: Math.round(end * 1e9) / 1e9,
-            branch: i,
-            state: 0,
-          });
+    // 长周期（仅池 LCM 会走到这里）只预热 1 个周期：满电起步 + 容量钳位，
+    // 1 个完整 LCM 周期后电池已进入稳态；再多预热只是成倍增加耗时。
+    const isLongPoolPeriod = period > MAX_SIMULATION_DURATION;
+    const warmupCycles = isLongPoolPeriod ? 1 : WARMUP_CYCLES;
+    const maxPhaseOffset = oscillatingBranches.reduce((maxOffset, branch) => {
+      const offsetSeconds =
+        normalizePhaseOffsetCells(branch.phaseOffsetCells) *
+        CONSTANTS.BELT_INTERVAL;
+      return Math.max(maxOffset, offsetSeconds);
+    }, 0);
+    const warmupDuration = Math.max(
+      period * warmupCycles,
+      maxPhaseOffset + period,
+    );
+    const totalDuration = warmupDuration + period;
+    const timelineSize = Math.ceil(totalDuration);
+    // Hard memory fence: refuse allocation of runaway timelines
+    const timelineCap = isLongPoolPeriod
+      ? MAX_POOL_TIMELINE_SAMPLES
+      : MAX_TIMELINE_SAMPLES;
+    if (
+      !Number.isFinite(timelineSize) ||
+      timelineSize <= 0 ||
+      timelineSize > timelineCap
+    ) {
+      return { success: false, reason: "period_too_long" };
+    }
+
+    const powerTimeline = new Array(timelineSize).fill(0);
+    const branchBurnTimeline = oscillatingBranches.map(() =>
+      new Array(timelineSize).fill(0),
+    );
+
+    for (const [branchIndex, branch] of oscillatingBranches.entries()) {
+      const inputInterval = branchIntervals[branchIndex];
+      if (!Number.isFinite(inputInterval) || inputInterval <= 0) {
+        continue;
       }
-    }
-    const sampleCount = Math.min(1200, Math.ceil(period));
-    for (let i = 0; i <= sampleCount; i += 1) {
-      events.push({
-        time: Math.round((warmup + (period * i) / sampleCount) * 1e9) / 1e9,
-        sample: i,
-      });
-    }
-    events.sort((a, b) => a.time - b.time);
-    const states = branches.map(() => 0);
-    const batteryLog: number[] = [];
-    const powerLog: number[] = [];
-    const poolPowerLog: number[] = [];
-    const burnStateLog = oscillatingBranches.map(() => [] as number[]);
-    let battery = this.batteryCapacity;
-    let minBattery = battery;
-    let supply = constantPower;
-    let poolSupply = this.poolBasePower;
-    let previousTime = 0;
-    let squaredPower = 0;
-    let index = 0;
-    while (index < events.length) {
-      const time = events[index].time;
-      const elapsed = time - previousTime;
-      battery = Math.min(
-        this.batteryCapacity,
-        battery + (supply - this.targetPower) * elapsed,
+      const phaseOffsetCells = normalizePhaseOffsetCells(
+        branch.phaseOffsetCells,
       );
-      if (battery < -1e-6)
-        return { success: false, reason: "battery_depleted_preheat" };
-      if (previousTime >= warmup - 1e-8) {
-        squaredPower += supply * supply * elapsed;
-      }
-      if (time >= warmup - 1e-8) {
-        minBattery = Math.min(minBattery, battery);
-        if (
-          battery <
-          (this.batteryCapacity * this.minBatteryPercent) / 100 - 1e-6
-        ) {
-          return { success: false, reason: "battery_below_min", minBattery };
+      const branchStartTime = phaseOffsetCells * CONSTANTS.BELT_INTERVAL;
+      let lastBurnEnd = 0;
+
+      const limiterK = limiterKs[branchIndex];
+      const splitPath = splitPaths[branchIndex];
+      let arrivals: number[];
+      if (limiterK != null && splitPath != null) {
+        // 限速分支：母带格位先按 n-of-5 放行，再经分流树轮转，逐格推出本支路到达时刻
+        arrivals = branchArrivalTimes(
+          limiterK,
+          splitPath,
+          0,
+          totalDuration - branchStartTime,
+        ).map((dt) => branchStartTime + dt);
+      } else {
+        // 非限速分支：均匀到达，保持原逻辑（同样的浮点累加）
+        arrivals = [];
+        for (let t = branchStartTime; t < totalDuration; t += inputInterval) {
+          arrivals.push(t);
         }
       }
-      let sample: number | undefined;
-      while (
-        index < events.length &&
-        Math.abs(events[index].time - time) < 1e-8
-      ) {
-        const event = events[index++];
-        if (event.branch !== undefined) states[event.branch] = event.state ?? 0;
-        if (event.sample !== undefined) sample = event.sample;
+
+      // 池入口排队（仍按 burnStart = max(到达, 上一份结束)）：
+      //   - 长期：一个周期内到达件数 × 燃烧时长 > 周期 → 排队无限增长，必然堵满；
+      //   - 瞬时：queued = 已到达件数 − 已开始燃烧件数（不含正在烧的那份），
+      //     只在到达时刻增长，逐到达检查即得峰值；> POOL_INPUT_BUFFER 即堵带。
+      // 两者都判方案无效，不静默继续。
+      const rateFuel = branch.fuel ?? fuel;
+      const arrivalsInCycle = arrivals.filter(
+        (a) => a >= warmupDuration - 1e-9 && a < totalDuration - 1e-9,
+      ).length;
+      if (arrivalsInCycle * rateFuel.burnTime > period + 1e-6) {
+        return { success: false, reason: "pool_buffer_overflow" };
       }
-      supply = constantPower;
-      poolSupply = this.poolBasePower;
-      for (let i = 0; i < states.length; i += 1) {
-        const power = states[i] * branchFuels[i].power;
-        supply += power;
-        if (i >= systemCount) poolSupply += power;
+      const burnStarts: number[] = [];
+      let startedCount = 0;
+      for (const [arrivalIndex, t] of arrivals.entries()) {
+        const branchFuel = branch.fuel ?? fuel;
+        const burnStart = Math.max(t, lastBurnEnd);
+        const burnEnd = burnStart + branchFuel.burnTime;
+        lastBurnEnd = burnEnd;
+        burnStarts.push(burnStart);
+        while (
+          startedCount < burnStarts.length &&
+          burnStarts[startedCount] <= t + 1e-9
+        ) {
+          startedCount += 1;
+        }
+        if (arrivalIndex + 1 - startedCount > POOL_INPUT_BUFFER) {
+          return { success: false, reason: "pool_buffer_overflow" };
+        }
+
+        // 精确分数积分：每个 1 秒格子只计入与燃烧区间 [burnStart, burnEnd) 的真实重叠时长，
+        // 不再对起止时刻做 floor/ceil 整格计入（旧做法每个脉冲最多多算近 2 秒额定功率）。
+        const start = Math.max(0, Math.floor(burnStart));
+        const end = Math.min(Math.ceil(burnEnd), timelineSize);
+        for (let i = start; i < end; i += 1) {
+          const overlap = Math.min(burnEnd, i + 1) - Math.max(burnStart, i);
+          if (overlap <= 0) continue;
+          powerTimeline[i] += branchFuel.power * overlap;
+          branchBurnTimeline[branchIndex][i] = 1;
+        }
       }
-      if (sample !== undefined) {
+    }
+
+    const checkStart = Math.floor(warmupDuration);
+    const checkEnd = Math.floor(totalDuration);
+    const cyclePower = powerTimeline.slice(checkStart, checkEnd);
+
+    const minBatteryRequired =
+      (this.batteryCapacity * this.minBatteryPercent) / 100;
+    let battery = this.batteryCapacity;
+    let minBattery = battery;
+    const batteryLog: number[] = [];
+    const powerLog: number[] = [];
+    const burnStateLog = oscillatingBranches.map(() => [] as number[]);
+    const preciseBatteryLog: number[] = [];
+    const precisePowerLog: number[] = [];
+    const preciseBurnStateLog = oscillatingBranches.map(() => [] as number[]);
+
+    for (let t = 0; t < checkStart; t += 1) {
+      const supply = baseConfig.totalPower + powerTimeline[t];
+      battery += supply - this.targetPower - POWER_INTEGRATION_MARGIN_W;
+      if (battery > this.batteryCapacity) {
+        battery = this.batteryCapacity;
+      }
+      if (battery < 0) {
+        return { success: false, reason: "battery_depleted_preheat" };
+      }
+    }
+
+    const sampleStep = period >= 2000 ? Math.ceil(period / 500) : 1;
+    for (let t = checkStart; t < checkEnd; t += 1) {
+      const supply = baseConfig.totalPower + powerTimeline[t];
+      battery += supply - this.targetPower - POWER_INTEGRATION_MARGIN_W;
+
+      if (battery > this.batteryCapacity) {
+        battery = this.batteryCapacity;
+      }
+      if (battery < minBattery) {
+        minBattery = battery;
+      }
+
+      if (period < 2000 || (t - checkStart) % sampleStep === 0) {
         batteryLog.push(battery);
         powerLog.push(supply);
-        poolPowerLog.push(poolSupply);
-        for (let i = 0; i < systemCount; i += 1)
-          burnStateLog[i].push(states[i]);
+        for (let i = 0; i < burnStateLog.length; i += 1) {
+          burnStateLog[i].push(branchBurnTimeline[i][t]);
+        }
       }
-      previousTime = time;
+
+      // Cap precise logs: full 1Hz only for short cycles; long cycles reuse sampleStep
+      if (period < 2000 || (t - checkStart) % sampleStep === 0) {
+        preciseBatteryLog.push(battery);
+        precisePowerLog.push(supply);
+        for (let i = 0; i < preciseBurnStateLog.length; i += 1) {
+          preciseBurnStateLog[i].push(branchBurnTimeline[i][t]);
+        }
+      }
+
+      if (battery < minBatteryRequired) {
+        return {
+          success: false,
+          reason: "battery_below_min",
+          minBattery,
+        };
+      }
     }
+
     const avgPower =
-      constantPower +
-      branches.reduce(
-        (sum, _, i) =>
-          sum + (branchFuels[i].power * branchFuels[i].burnTime) / intervals[i],
+      cyclePower.reduce((sum: number, p: number) => sum + p, 0) /
+        cyclePower.length +
+      baseConfig.totalPower;
+    const variance =
+      cyclePower.reduce(
+        (sum: number, p: number) =>
+          sum + (p - (avgPower - baseConfig.totalPower)) ** 2,
         0,
-      );
+      ) / cyclePower.length;
+    const waste = avgPower - this.targetPower;
+
     return {
       success: true,
       period,
       avgPower,
-      waste: avgPower - this.targetPower,
-      variance: Math.max(0, squaredPower / period - avgPower * avgPower),
+      waste,
+      variance,
       minBattery,
       minBatteryPercent: (minBattery / this.batteryCapacity) * 100,
       batteryLog,
       powerLog,
       burnStateLog,
-      poolPowerLog,
-      preciseBatteryLog: batteryLog,
-      precisePowerLog: powerLog,
-      preciseBurnStateLog: burnStateLog,
+      preciseBatteryLog,
+      precisePowerLog,
+      preciseBurnStateLog,
+      // 每个日志点代表的秒数（batteryLog/powerLog/precise* 共用同一采样步长）
+      logSecondsPerPoint: sampleStep,
     };
   }
 }
@@ -923,9 +1021,15 @@ export class FactoryDesigner {
   poolDeviceCost: number;
   /** 扣掉池占用后，留给系统震荡分支的设备预算 */
   deviceBudget: number;
-  poolBranches: SimulationBranch[];
-  poolBasePower: number;
-  poolsFeasible: boolean;
+  /** 自定义震荡热能池的分段功率（供曲线还原方波） */
+  poolSegments: Array<{
+    /** 满速带恒定功率 */
+    constant: number;
+    /** 余量分支燃烧时的瞬时功率（燃料额定功率） */
+    pulseWatt: number;
+    cycle: number;
+    onDuration: number;
+  }>;
   /** 自定义震荡热能池：按燃料汇总（满速带 / 余量震荡），供燃料 BOM 计算 */
   poolFuelStats: Map<
     string,
@@ -936,6 +1040,20 @@ export class FactoryDesigner {
       oscWatt: number;
     }
   >;
+  /** 用户输入的目标功率（未扣池功率），供仿真使用 */
+  originalTargetPower: number;
+  /** 池满速带合计功率（恒定供给，参与仿真） */
+  poolBandWatt: number;
+  /** 池余量震荡分支（按 2D 周期脉冲供电，参与仿真） */
+  poolBranches: Array<{
+    denominator: number;
+    branchInterval: number;
+    power: number;
+    fuel: Fuel;
+    phaseOffsetCells: number;
+  }>;
+  /** 自定义池投料实际拆分明细（空数组 = 没有启用池），随方案挂给 UI */
+  poolFeedSplit: PoolFeedSplitInfo[];
   validDenominators: number[];
   simulator: PowerCycleSimulator;
 
@@ -943,10 +1061,13 @@ export class FactoryDesigner {
     this.targetPower = params.targetPower;
     // v1.11.1: internal wide-window search; ignore tight UI/share values.
     this.minBatteryPercent = MIN_BATTERY_CUTOFF;
+    // 只有显式放宽（> 内部宽窗 SEARCH_MAX_WASTE）才采用 params.maxWaste；
+    // 默认 1000 / 老分享码解码强制的 1000 仍走 1200 宽窗，行为不变
     const requestedWaste = Number(params.maxWaste);
-    this.maxWaste = Number.isFinite(requestedWaste)
-      ? Math.max(SEARCH_MAX_WASTE, requestedWaste)
-      : SEARCH_MAX_WASTE;
+    this.maxWaste =
+      Number.isFinite(requestedWaste) && requestedWaste > SEARCH_MAX_WASTE
+        ? requestedWaste
+        : SEARCH_MAX_WASTE;
     const resolvedPrimary = resolveFuel(
       params.primaryFuelId,
       params.fuelOverrides,
@@ -1014,31 +1135,53 @@ export class FactoryDesigner {
     // 自定义震荡热能池：投料量上限 → 满速带 + 余量震荡，功率从目标缺口里扣除
     this.poolPower = 0;
     this.poolDeviceCost = 0;
-    this.poolBranches = [];
-    this.poolBasePower = 0;
-    this.poolsFeasible = true;
+    this.poolSegments = [];
     this.poolFuelStats = new Map();
-    for (const poolCfg of params.oscPools ?? []) {
+    this.poolBandWatt = 0;
+    this.poolBranches = [];
+    this.poolFeedSplit = [];
+    for (const [poolIndex, poolCfg] of (params.oscPools ?? []).entries()) {
       if (!poolCfg || poolCfg.enabled === false) continue;
       if (!poolCfg.fuelId || poolCfg.fuelId === "none") continue;
       const poolFuel = resolveFuel(poolCfg.fuelId, params.fuelOverrides);
       if (!poolFuel) continue;
-      const perMin = Number(poolCfg.maxPerMin) || 0;
-      if (!(perMin > 0)) continue;
+      // 投料先过 splitPoolFeed：十分位取整后，按燃料满速拆多条常驻 + 零头。
+      // 常驻台数只由 poolPowerForRate 记成满速带（constant），不写进 manualBaseLines，
+      // 否则功率和 BOM 会重复计算。
+      const feed = splitPoolFeed(
+        poolCfg.fuelId,
+        poolCfg.maxPerMin,
+        params.fuelOverrides,
+      );
+      if (!feed.active) continue;
+      const perMin = feed.ratePerMin;
+      const deviceLimit = normalizeDeviceLimit(poolCfg.deviceLimit);
       const rated = poolPowerForRate(poolFuel, perMin, {
-        deviceLimit: normalizeDeviceLimit(poolCfg.deviceLimit),
+        // deviceLimit=0/非法 → 按默认 48；其余限制在 1..48（第 7 步）
+        deviceLimit,
       });
-      this.poolsFeasible &&= rated.feasible;
+      this.poolFeedSplit.push({
+        index: poolIndex,
+        id: String(poolCfg.id ?? poolIndex),
+        fuelId: poolFuel.id,
+        requestedPerMin: feed.ratePerMin,
+        fullSpeedPerMin: feed.fullSpeedPerMin,
+        residentCount: feed.residentCount,
+        remainderPerMin: feed.remainderPerMin,
+        deviceCost: rated.deviceCost,
+        deviceLimit,
+      });
+      if (!rated.feasible) continue;
       this.poolPower += rated.watt;
-      this.poolBasePower += rated.bands.watt;
       this.poolDeviceCost += rated.deviceCost;
-      if (rated.remainderDenominator !== null) {
-        this.poolBranches.push({
-          denominator: rated.remainderDenominator,
-          branchInterval: CONSTANTS.BELT_INTERVAL * rated.remainderDenominator,
-          fuel: poolFuel,
-        });
-      }
+      const cycle =
+        rated.remainderDenominator != null ? 2 * rated.remainderDenominator : 0;
+      this.poolSegments.push({
+        constant: rated.bands.watt,
+        pulseWatt: poolFuel.power,
+        cycle,
+        onDuration: cycle > 0 ? Math.min(poolFuel.burnTime, cycle) : 0,
+      });
       const stat = this.poolFuelStats.get(poolFuel.id) ?? {
         bandCount: 0,
         bandWatt: 0,
@@ -1047,24 +1190,72 @@ export class FactoryDesigner {
       };
       stat.bandCount += rated.bands.generators;
       stat.bandWatt += rated.bands.watt;
-      stat.oscRatePerMin += rated.remainderPerMin;
+      // 第 1 步：零头向下取档后，用量按实际投料（带速/D）统计，恒 ≤ 申请量
+      stat.oscRatePerMin += rated.remainderActualPerMin;
       stat.oscWatt += rated.remainderWatt;
       this.poolFuelStats.set(poolFuel.id, stat);
+      this.poolBandWatt += rated.bands.watt;
+      if (
+        rated.remainderDenominator != null &&
+        rated.remainderDenominator > 0 &&
+        rated.remainderWatt > 0
+      ) {
+        this.poolBranches.push({
+          denominator: rated.remainderDenominator,
+          branchInterval: 2 * rated.remainderDenominator,
+          // 分支功率必须是燃烧时的瞬时功率（燃料额定），平均功率由占空比决定
+          power: poolFuel.power,
+          fuel: poolFuel,
+          phaseOffsetCells: 0,
+        });
+      }
     }
-    this.poolsFeasible &&= this.poolDeviceCost <= DEFAULT_DEVICE_LIMIT;
+    this.originalTargetPower = Number(params.targetPower) || 0;
+    this.poolPower = Math.min(this.poolPower, this.originalTargetPower);
     this.deviceBudget = Math.max(0, DEFAULT_DEVICE_LIMIT - this.poolDeviceCost);
-    this.targetPower = params.targetPower - this.poolPower;
+    // 求解只针对「目标 − 池功率」的缺口，但仿真必须按真实目标算电池
+    this.targetPower = Math.max(0, this.originalTargetPower - this.poolPower);
     this.validDenominators = generateValidDenominators();
     this.simulator = new PowerCycleSimulator({
-      targetPower: params.targetPower,
-      poolBranches: this.poolBranches,
-      poolBasePower: this.poolBasePower,
+      targetPower: this.originalTargetPower,
       minBatteryPercent: this.minBatteryPercent,
       batteryCapacity: this.batteryCapacity,
       inputInterval: Number.isFinite(this.inputInterval)
         ? this.inputInterval
         : 0,
     });
+  }
+
+  /**
+   * 带自定义震荡热能池的仿真：满速带作为恒定供给、余量分支作为脉冲分支一起进仿真，
+   * 这样电池曲线与最低电量才会反映真实的池间歇供电。
+   */
+  private _simulate(
+    baseConfig: { totalPower: number },
+    branchConfigs: Array<{
+      denominator: number;
+      phaseOffsetCells?: number;
+      branchInterval?: number;
+      maxBranchInterval?: number;
+      localDenominator?: number;
+      baseInterval?: number;
+      requiresLimiter?: boolean;
+      limiterSpeed?: number | null;
+      limiterK?: number;
+      fuel?: Fuel;
+    }>,
+    fuel: Fuel,
+  ): SimulateCycleResult {
+    if (this.poolBranches.length === 0 && this.poolBandWatt === 0) {
+      return this.simulator.simulateCycle(baseConfig, branchConfigs, fuel);
+    }
+    return this.simulator.simulateCycle(
+      { ...baseConfig, totalPower: baseConfig.totalPower + this.poolBandWatt },
+      [...branchConfigs, ...this.poolBranches],
+      fuel,
+      // 池分支与系统分支的 LCM 常超 1200s，单独放宽（见 MAX_POOL_SIMULATION_DURATION）
+      { maxPeriod: MAX_POOL_SIMULATION_DURATION },
+    );
   }
 
   /** 限速为 0（inputInterval === Infinity）时的安全判断 */
@@ -1335,11 +1526,6 @@ export class FactoryDesigner {
 
       for (const comboIdx of combinations) {
         const combo = comboIdx.map((i) => branchOptions[i]);
-        if (
-          combo.reduce((sum, opt) => sum + opt.deviceCost, 0) >
-          this.deviceBudget
-        )
-          continue;
         const theoryPower = combo.reduce((sum, opt) => sum + opt.power, 0);
         const theoryTotal = baseConfig.totalPower + theoryPower;
         const theoryWaste = theoryTotal - this.targetPower;
@@ -1350,6 +1536,7 @@ export class FactoryDesigner {
           denominator: opt.denominator,
           localDenominator: opt.localDenominator,
           branchInterval: opt.branchInterval,
+          maxBranchInterval: opt.maxBranchInterval,
           phaseOffsetCells: this.branchPhaseOffsets[i] ?? 0,
           power: opt.power,
           limiterSpeed: opt.limiterSpeed,
@@ -1365,11 +1552,7 @@ export class FactoryDesigner {
           },
         }));
 
-        const result = this.simulator.simulateCycle(
-          baseConfig,
-          branchConfigs,
-          fuel,
-        );
+        const result = this._simulate(baseConfig, branchConfigs, fuel);
 
         if (
           result.success &&
@@ -1418,7 +1601,7 @@ export class FactoryDesigner {
             burnStateLog: result.burnStateLog ?? [],
             preciseBatteryLog: result.preciseBatteryLog ?? [],
             precisePowerLog: result.precisePowerLog ?? [],
-            poolPowerLog: result.poolPowerLog,
+            logSecondsPerPoint: result.logSecondsPerPoint,
             preciseBurnStateLog: result.preciseBurnStateLog ?? [],
           });
         }
@@ -1451,8 +1634,7 @@ export class FactoryDesigner {
           o.power <= maxSinglePower &&
           Number.isFinite(o.branchInterval) &&
           o.branchInterval > 0 &&
-          o.branchInterval <= MAX_BRANCH_INTERVAL &&
-          o.deviceCost <= this.deviceBudget,
+          o.branchInterval <= MAX_BRANCH_INTERVAL,
       )
       .sort((a, b) => {
         if (a.hardwareCost !== b.hardwareCost)
@@ -1471,6 +1653,7 @@ export class FactoryDesigner {
       denominator: opt.denominator,
       localDenominator: opt.localDenominator,
       branchInterval: opt.branchInterval,
+      maxBranchInterval: opt.maxBranchInterval,
       phaseOffsetCells: this.branchPhaseOffsets[index] ?? 0,
       power: opt.power,
       limiterSpeed: opt.limiterSpeed,
@@ -1545,7 +1728,7 @@ export class FactoryDesigner {
       burnStateLog: result.burnStateLog ?? [],
       preciseBatteryLog: result.preciseBatteryLog ?? [],
       precisePowerLog: result.precisePowerLog ?? [],
-      poolPowerLog: result.poolPowerLog,
+      logSecondsPerPoint: result.logSecondsPerPoint,
       preciseBurnStateLog: result.preciseBurnStateLog ?? [],
     };
   }
@@ -1565,11 +1748,7 @@ export class FactoryDesigner {
     let simCount = 0;
 
     const tryCombo = (opts: BranchLimiterPlan[], fuels: Fuel[]): boolean => {
-      if (
-        opts.reduce((sum, opt) => sum + opt.deviceCost, 0) > this.deviceBudget
-      )
-        return false;
-      // returns true if simulation budget exhausted
+      // returns true if budget exhausted
       if (simCount >= MAX_SIM_CALLS) return true;
       const theoryPower = opts.reduce((sum, o) => sum + o.power, 0);
       const theoryWaste =
@@ -1580,11 +1759,7 @@ export class FactoryDesigner {
         this._optToBranchConfig(opt, i, fuels[i]),
       );
       simCount += 1;
-      const result = this.simulator.simulateCycle(
-        baseConfig,
-        branchConfigs,
-        primary, // fallback; per-branch fuel used inside
-      );
+      const result = this._simulate(baseConfig, branchConfigs, primary);
       if (
         result.success &&
         result.waste != null &&
@@ -1737,6 +1912,65 @@ export class FactoryDesigner {
     ].join("|");
   }
 
+  /**
+   * 纯常驻方案（无系统震荡分支）也要把自定义振荡池带进电池仿真：
+   * 池余量是脉冲供电，靠平均功率无法判断会不会停机。
+   * 返回 null 表示该方案在真实电池约束下不可行。
+   */
+  private _applyPoolSimulation(
+    out: SolutionResult,
+    baseTotalPower: number,
+  ): SolutionResult | null {
+    if (this.poolFeedSplit.length > 0) out.poolFeedSplit = this.poolFeedSplit;
+    // 未启用任何自定义池：原样返回，不能再按 maxWaste 二次过滤
+    // （纯常驻方案允许超出 maxWaste 去覆盖硬顶档位，例如 matrix-7665 的 9800W 格）
+    if (this.poolBranches.length === 0 && this.poolBandWatt === 0) return out;
+    const wasteCap = this.maxWaste;
+    if (this.poolBranches.length === 0) {
+      // 只有满速带：恒定供给，直接并入均值，并按真实均值复查浪费上限
+      out.avgPower += this.poolBandWatt;
+      out.waste = out.avgPower - this.originalTargetPower;
+      if (out.waste > wasteCap + 0.5) {
+        // 方案 B：池满速带本身（未钳制的 rated 功率）就 ≥ 目标 + 冗余上限时，
+        // 任何常驻组合都压不进窗口。恒定供给、电池不掉，物理上成立：
+        // 放出来并标记「配置不优」，不混进通用无解。其它超限候选照常过滤。
+        const target = this.originalTargetPower;
+        if (target > 0 && this.poolBandWatt >= target + wasteCap) {
+          out.poolOverSupply = {
+            peakW: out.avgPower,
+            targetW: target,
+            overPercent: Math.round((out.waste / target) * 1000) / 10,
+          };
+          return out;
+        }
+        return null;
+      }
+      return out;
+    }
+    const sim = this._simulate(
+      { totalPower: baseTotalPower },
+      [],
+      this.primaryFuel,
+    );
+    if (!sim.success) return null;
+    // 池功率可能大于目标缺口：按真实均值复查浪费上限
+    if (sim.waste > wasteCap + 0.5) return null;
+    out.avgPower = sim.avgPower;
+    out.waste = sim.waste;
+    out.variance = sim.variance;
+    out.period = sim.period;
+    out.minBattery = sim.minBattery;
+    out.minBatteryPercent = sim.minBatteryPercent;
+    out.batteryLog = sim.batteryLog;
+    out.powerLog = sim.powerLog;
+    out.burnStateLog = sim.burnStateLog;
+    out.preciseBatteryLog = sim.preciseBatteryLog;
+    out.precisePowerLog = sim.precisePowerLog;
+    out.logSecondsPerPoint = sim.logSecondsPerPoint;
+    out.preciseBurnStateLog = sim.preciseBurnStateLog;
+    return out;
+  }
+
   private runOscillationPipelines(): SolutionResult[] {
     const layered = this.calculateBasePower();
     const baseConfig = {
@@ -1755,7 +1989,7 @@ export class FactoryDesigner {
     const directBaseOutputs = useLayeredOnly
       ? (() => {
           const waste = baseConfig.totalPower - this.targetPower;
-          if (waste < 0) return [] as SolutionResult[];
+          if (waste < 0 || waste > this.maxWaste) return [] as SolutionResult[];
           const fuelBOM = buildUnifiedBOM(
             layeredBaseDetails,
             null,
@@ -1768,53 +2002,8 @@ export class FactoryDesigner {
             this.inputInterval,
             this.poolFuelStats,
           );
-          return [
-            buildSolutionOutput({
-              baseConfig,
-              primaryFuel: this.primaryFuel,
-              targetPower: this.targetPower,
-              inputInterval: this.inputInterval,
-              inputSourceId: this.inputSource.id,
-              rateLimitPerMin: null,
-              isRateLimited: false,
-              excludeBelt: this.excludeBelt,
-              batteryCapacity: this.batteryCapacity,
-              baseFuelPerSec: layeredBaseFuelPerSec,
-              solution: null,
-              oscillatingFuelPerSec: 0,
-              baseDetails: layeredBaseDetails,
-              fuelBOM,
-            }),
-          ];
-        })()
-      : this._getDirectBaseConfigs().map((directBaseConfig) => {
-          const baseFuelPerSec =
-            directBaseConfig.generators > 0
-              ? directBaseConfig.generators / this.primaryFuel.burnTime
-              : 0;
-          // 旧路径：用 direct 台数合成简易 baseDetails，保持 BOM 可用
-          const autoCount = directBaseConfig.generators;
-          const details: BasePowerDetails = {
-            corePower: CONSTANTS.BASE_POWER,
-            manualLines: [],
-            autoBaseCount: autoCount,
-            autoBaseFuel: autoCount > 0 ? this.primaryFuel : undefined,
-            totalBasePower: directBaseConfig.totalPower,
-          };
-          const fuelBOM = buildUnifiedBOM(
-            details,
-            null,
-            0,
-            this.primaryFuel,
-            this.secondaryFuel,
-            this.fuelOverrides,
-            0,
-            null,
-            this.inputInterval,
-            this.poolFuelStats,
-          );
-          return buildSolutionOutput({
-            baseConfig: directBaseConfig,
+          const out = buildSolutionOutput({
+            baseConfig,
             primaryFuel: this.primaryFuel,
             targetPower: this.targetPower,
             inputInterval: this.inputInterval,
@@ -1823,13 +2012,64 @@ export class FactoryDesigner {
             isRateLimited: false,
             excludeBelt: this.excludeBelt,
             batteryCapacity: this.batteryCapacity,
-            baseFuelPerSec,
+            baseFuelPerSec: layeredBaseFuelPerSec,
             solution: null,
             oscillatingFuelPerSec: 0,
-            baseDetails: details,
+            baseDetails: layeredBaseDetails,
             fuelBOM,
           });
-        });
+          const withPool = this._applyPoolSimulation(
+            out,
+            baseConfig.totalPower,
+          );
+          return withPool ? [withPool] : [];
+        })()
+      : this._getDirectBaseConfigs()
+          .map((directBaseConfig) => {
+            const baseFuelPerSec =
+              directBaseConfig.generators > 0
+                ? directBaseConfig.generators / this.primaryFuel.burnTime
+                : 0;
+            // 旧路径：用 direct 台数合成简易 baseDetails，保持 BOM 可用
+            const autoCount = directBaseConfig.generators;
+            const details: BasePowerDetails = {
+              corePower: CONSTANTS.BASE_POWER,
+              manualLines: [],
+              autoBaseCount: autoCount,
+              autoBaseFuel: autoCount > 0 ? this.primaryFuel : undefined,
+              totalBasePower: directBaseConfig.totalPower,
+            };
+            const fuelBOM = buildUnifiedBOM(
+              details,
+              null,
+              0,
+              this.primaryFuel,
+              this.secondaryFuel,
+              this.fuelOverrides,
+              0,
+              null,
+              this.inputInterval,
+              this.poolFuelStats,
+            );
+            const out = buildSolutionOutput({
+              baseConfig: directBaseConfig,
+              primaryFuel: this.primaryFuel,
+              targetPower: this.targetPower,
+              inputInterval: this.inputInterval,
+              inputSourceId: this.inputSource.id,
+              rateLimitPerMin: null,
+              isRateLimited: false,
+              excludeBelt: this.excludeBelt,
+              batteryCapacity: this.batteryCapacity,
+              baseFuelPerSec,
+              solution: null,
+              oscillatingFuelPerSec: 0,
+              baseDetails: details,
+              fuelBOM,
+            });
+            return this._applyPoolSimulation(out, directBaseConfig.totalPower);
+          })
+          .filter((item): item is SolutionResult => item !== null);
 
     const allOscillatingSolutions: OscillatingSolutionInput[] = [];
     if (baseConfig.totalPower < this.targetPower) {
@@ -1880,18 +2120,7 @@ export class FactoryDesigner {
       uniqueSolutions.push(solution);
     }
 
-    const outputs: SolutionResult[] = [];
-    for (const output of directBaseOutputs) {
-      const result = this.simulator.simulateCycle(
-        output.baseConfig,
-        [],
-        this.primaryFuel,
-      );
-      if (result.success) {
-        const { success: _success, ...simulation } = result;
-        outputs.push({ ...output, ...simulation });
-      }
-    }
+    const outputs: SolutionResult[] = [...directBaseOutputs];
     for (const solution of uniqueSolutions) {
       const oscillatingFuelPerSec = solution.branches
         ? solution.branches.reduce(
@@ -1901,16 +2130,16 @@ export class FactoryDesigner {
                 denominator: number;
                 branchInterval?: number;
                 localDenominator?: number;
+                limiterSpeed?: number | null;
+                requiresLimiter?: boolean;
               },
             ) =>
               (() => {
-                const branchInterval =
-                  branch.branchInterval != null &&
-                  Number.isFinite(branch.branchInterval) &&
-                  branch.branchInterval > 0
-                    ? branch.branchInterval
-                    : this.inputInterval *
-                      (branch.localDenominator ?? branch.denominator);
+                // 平均间隔；缺字段时限流分支用 60/limiterSpeed × localD，不再用 inputInterval × localD
+                const branchInterval = resolveMeanBranchInterval(
+                  branch,
+                  this.inputInterval,
+                );
                 if (
                   branchInterval === Infinity ||
                   branchInterval <= 0 ||
@@ -1975,37 +2204,17 @@ export class FactoryDesigner {
   }
 
   private _buildOutputSignature(solution: SolutionResult): string {
-    const round = (value: number, digits: number): number => {
-      const factor = 10 ** digits;
-      return Math.round(value * factor) / factor;
-    };
-    const branchKey = (solution.oscillating || [])
-      .map((b) => {
-        const fid =
-          b.fuelId ?? solution.oscillatingFuel?.id ?? solution.fuel.id;
-        const lim =
-          b.limiterSpeed == null || !Number.isFinite(b.limiterSpeed)
-            ? "n"
-            : String(b.limiterSpeed);
-        return `${fid}:${b.denominator}:${lim}`;
-      })
-      .join(",");
-    return [
-      solution.isMixed ? "mix" : "mono",
-      round(solution.baseConfig.totalPower, 1),
-      solution.baseDetails?.autoBaseCount ?? 0,
-      branchKey,
-      solution.branchCount,
-      round(solution.avgPower, 1),
-      round(solution.waste, 1),
-    ].join("|");
+    return buildCandidateSignature(solution);
   }
 
+  /**
+   * 第 3 步：拆出「合并去重后的全部候选解」，供 worker 在完整候选集上做池蓄电预检
+   * （只在矩阵每格最优解上剔除会误丢同格里 waste 足够的候选）。
+   */
   solveCandidates(): SolutionResult[] {
-    if (!this.poolsFeasible) return [];
     const savedAuto = this.autoPlanBasePools;
     this.autoPlanBasePools = true;
-    const trackA = savedAuto === false ? [] : this.runOscillationPipelines();
+    const trackA = this.runOscillationPipelines();
     this.autoPlanBasePools = false;
     const trackB = this.runOscillationPipelines();
     this.autoPlanBasePools = savedAuto;
@@ -2020,17 +2229,32 @@ export class FactoryDesigner {
     }
 
     for (const sol of merged) {
-      sol.poolSimulated = true;
-      sol.logSecondsPerPoint =
-        sol.period > 0 ? sol.period / (sol.powerLog.length - 1) : 1;
-      if (this.poolBasePower >= this.simulator.targetPower + this.maxWaste) {
-        sol.poolOverSupply = {
-          peakW: sol.avgPower,
-          targetW: this.simulator.targetPower,
-          overPercent: (100 * sol.waste) / this.simulator.targetPower,
-        };
+      if (this.poolFeedSplit.length > 0) {
+        sol.poolFeedSplit = this.poolFeedSplit;
       }
     }
+
+    // 池功率已随仿真进入 powerLog / batteryLog；
+    // 这里只把池功率加回方案均值（用于展示与 waste 对照），并单独给出池曲线。
+    if (this.poolPower > 0) {
+      const poolAt = (seconds: number): number =>
+        this.poolSegments.reduce((sum, seg) => {
+          const on =
+            seg.cycle > 0 && seconds % seg.cycle < seg.onDuration
+              ? seg.pulseWatt
+              : 0;
+          return sum + seg.constant + on;
+        }, 0);
+
+      for (const sol of merged) {
+        if (Array.isArray(sol.powerLog) && !Array.isArray(sol.poolPowerLog)) {
+          // powerLog 每点对应 logSecondsPerPoint 秒（period ≥ 2000 时 > 1），poolAt 的参数是秒。
+          const step = sol.logSecondsPerPoint ?? 1;
+          sol.poolPowerLog = sol.powerLog.map((_, i) => poolAt(i * step));
+        }
+      }
+    }
+
     return merged;
   }
 

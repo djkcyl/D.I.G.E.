@@ -12,20 +12,27 @@ import {
   MATRIX_COLS,
   MATRIX_ROWS,
 } from "../types/matrix";
+import { buildCandidateSignature } from "./candidateSignature";
 
 const WASTE_TOLERANCE = 5;
 
+/** 仅用于稳定候选比较的 waste 档位，不修改真实求解、投料或仿真数值。 */
+function comparisonWasteBand(waste: number): number {
+  return Math.round(waste / WASTE_TOLERANCE);
+}
+
 /**
- * Five-level Pareto: waste (5W tol) → splitters → branchCount →
- * secondary osc rate → variance. Matches FactoryDesigner.solve historical order.
+ * Stable ordering: fixed 5W waste bands → splitters → branchCount →
+ * secondary osc rate → variance → existing candidate signature.
+ * The final tie-break does not depend on input order or the JS runtime.
  */
 export function compareSolutions(
   a: SolutionResult,
   b: SolutionResult,
   secondaryId?: string | null,
 ): number {
-  const wasteDiff = a.waste - b.waste;
-  if (Math.abs(wasteDiff) > WASTE_TOLERANCE) return wasteDiff;
+  const bandDiff = comparisonWasteBand(a.waste) - comparisonWasteBand(b.waste);
+  if (bandDiff !== 0) return bandDiff;
   if (a.totalSplitters !== b.totalSplitters) {
     return a.totalSplitters - b.totalSplitters;
   }
@@ -41,7 +48,13 @@ export function compareSolutions(
       return aSubRate - bSubRate;
     }
   }
-  return a.variance - b.variance;
+  const varianceDiff = a.variance - b.variance;
+  if (varianceDiff !== 0) return varianceDiff;
+
+  const aSignature = buildCandidateSignature(a);
+  const bSignature = buildCandidateSignature(b);
+  if (aSignature === bSignature) return 0;
+  return aSignature < bSignature ? -1 : 1;
 }
 
 /** 右下角 (3路 × 千瓦级) 物理无意义，固定废解 */

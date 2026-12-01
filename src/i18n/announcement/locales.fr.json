@@ -79,9 +79,29 @@
   "changelog": {
     "sections": [
       {
+        "version": "v1.12.2",
+        "title": "v1.12.2 Nouveautés",
+        "defaultOpen": true,
+        "items": [
+          "Amélioration de la conservation des brouillons de pools oscillants, des causes d’échec et de l’affichage des extrémités des graphiques sur plusieurs jours."
+        ]
+      },
+      {
+        "version": "v1.12.1",
+        "title": "Nouveautés v1.12.1",
+        "defaultOpen": false,
+        "items": [
+          "Sur mobile, le tableau de décision et les profils restent fixés en haut, avec puissance et batterie sur une deuxième ligne dédiée.",
+          "Le tableau mobile se déplace par son titre, sans masquer la page environnante, qui reste défilable.",
+          "Ajout d’un bouton pour centrer le tableau après l’avoir déplacé.",
+          "Au-delà de la pleine vitesse d’un générateur, l’apport du pool est réparti en plusieurs générateurs et un reste, avec le détail affiché.",
+          "En cas d’échec du calcul, une cause probable s’affiche d’abord, avec le détail technique copiable."
+        ]
+      },
+      {
         "version": "v1.12.0",
         "title": "Nouveautés v1.12.0",
-        "defaultOpen": true,
+        "defaultOpen": false,
         "items": [
           "Prise en charge du jeu 1.7 : ajout de la batterie Wuling haute capacité (6400 W / 40 s), utilisable en carburant principal ou secondaire.",
           "Dépôt, suivi des problèmes et métadonnées du site sont regroupés dans une seule configuration, plus simple à maintenir.",
@@ -190,7 +210,8 @@
           "Le sélecteur de langue affiche le nom natif et la traduction",
           "Correction des noms de carburants/batteries/installations selon la terminologie officielle",
           "Correction d'un problème d'affichage lors du changement de solution"
-        ]
+        ],
+        "defaultOpen": false
       },
       {
         "version": "v1.5.0",
@@ -198,7 +219,8 @@
         "items": [
           "Ajout du choix de source d'entrée : Entrepôt / Emballeuse (10s/unité)",
           "Le mode emballeuse affiche désormais un avertissement"
-        ]
+        ],
+        "defaultOpen": false
       },
       {
         "version": "v1.4.0",
@@ -207,7 +229,8 @@
           "Précision améliorée du graphique cyclique pour mieux correspondre aux cycles de combustion",
           "Simplification automatique des grands jeux de données ; bascule « Valeurs précises » pour les détails complets",
           "Le survol affiche maintenant le temps"
-        ]
+        ],
+        "defaultOpen": false
       },
       {
         "version": "v1.3.0",
@@ -217,7 +240,8 @@
           "Zoom molette, glisser, pincer et panoramique sur mobile",
           "Lignes d'état de combustion par branche ajoutées",
           "Sections graphique, consommation et schéma repliables"
-        ]
+        ],
+        "defaultOpen": false
       }
     ]
   }

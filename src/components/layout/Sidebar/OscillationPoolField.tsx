@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { GAME_CONFIG } from "../../../config/game";
 import { useI18n } from "../../../i18n";
-import type { CalcParams } from "../../../types/calc";
+import type { CalcParams, SolutionResult } from "../../../types/calc";
 import type { Fuel } from "../../../utils/constants";
 import { FUEL_OPTIONS_DISPLAY, resolveFuel } from "../../../utils/constants";
 import {
@@ -14,7 +14,11 @@ import {
   computePoolBatteryNeed,
   poolSurplusHintWatt,
 } from "../../../utils/poolBatteryPrecheck";
-import { splitPoolFeed } from "../../../utils/poolFeedSplit";
+import { splitPoolFeed, toFeedTenths } from "../../../utils/poolFeedSplit";
+import {
+  describePoolPreference,
+  type PoolPreferenceFeedback,
+} from "../../../utils/poolPreference";
 import type { SelectOption } from "../../ui/Select";
 import Select from "../../ui/Select";
 import Toggle from "../../ui/Toggle";
@@ -24,28 +28,52 @@ export interface OscillationPoolFieldProps {
   params: CalcParams;
   onChange: (key: keyof CalcParams | string, value: unknown) => void;
   locale: string;
+  solution?: SolutionResult;
+  calculating?: boolean;
+  onLockFeedChange?: (params: CalcParams) => void;
 }
 
 const INPUT_CLASS =
   "w-full bg-endfield-gray border border-endfield-gray-light px-2 py-1.5 text-sm text-endfield-text-light focus:border-endfield-yellow focus:outline-none";
 
-function fmt(value: number, digits = 1): string {
-  if (!Number.isFinite(value)) return "—";
+function fmt(value: number | undefined, digits = 1): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   return Number.isInteger(value) ? String(value) : value.toFixed(digits);
 }
+
+const INTENT_STATUS: Record<
+  PoolPreferenceFeedback["kind"],
+  { label: string; style: string }
+> = {
+  preferred: {
+    label: "oscPoolIntentPreferred",
+    style: "text-green-400 border-green-500/40",
+  },
+  costly: {
+    label: "oscPoolIntentCostly",
+    style: "border-endfield-yellow/50 text-endfield-yellow",
+  },
+  no_match: {
+    label: "oscPoolIntentNoMatch",
+    style: "border-red-500/60 text-red-400",
+  },
+};
 
 const newPoolId = () =>
   `pool_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
 /**
  * 自定义震荡热能池：可定义任意多条。
- * 每条输入「每分钟投料上限」，程序折成「满速带 + 余量震荡」，
- * 功率从目标缺口里扣除；开关只控制是否参与计算，不清空配置。
+ * 每条输入投料，未锁定时沿用有限调整，锁定时严格采用原输入档。
+ * 功率从目标缺口里扣除；停用只影响参与核算，不当作锁定成功。
  */
 export default function OscillationPoolField({
   params,
   onChange,
   locale,
+  solution,
+  calculating = false,
+  onLockFeedChange,
 }: OscillationPoolFieldProps) {
   const { t } = useI18n();
   const pools = params.oscPools ?? [];
@@ -104,6 +132,11 @@ export default function OscillationPoolField({
   const rated = fuel
     ? poolPowerForRate(fuel, maxPerMin, { deviceLimit })
     : null;
+  const intentFeedback = describePoolPreference(
+    params,
+    solution,
+    pools.findIndex((pool) => pool.id === active?.id),
+  );
 
   // 联合校验：同一种电池也出现在自定义常驻热能池里时提示合计用量（不阻断求解）
   const sharedFuelPerMin = (() => {
@@ -137,6 +170,29 @@ export default function OscillationPoolField({
         pool.id === active.id ? { ...pool, ...patch } : pool,
       ),
     );
+  };
+
+  const toggleLockFeed = () => {
+    if (
+      !active ||
+      active.fuelId === "none" ||
+      !enabled ||
+      !(Number(active.maxPerMin) > 0)
+    )
+      return;
+    const nextLocked = active.lockFeedRate !== true;
+    const lockedRate = toFeedTenths(active.maxPerMin) / 10;
+    const nextPools = pools.map((pool) =>
+      pool.id === active.id
+        ? {
+            ...pool,
+            lockFeedRate: nextLocked,
+            maxPerMin: nextLocked ? lockedRate : active.maxPerMin,
+          }
+        : pool,
+    );
+    commit(nextPools);
+    onLockFeedChange?.({ ...params, oscPools: nextPools });
   };
 
   const addPool = () => {
@@ -203,7 +259,9 @@ export default function OscillationPoolField({
       <div className="flex flex-wrap items-center gap-1">
         {pools.map((pool, index) => {
           const poolFuel =
-            pool.fuelId !== "none" ? resolveFuel(pool.fuelId) : null;
+            pool.fuelId !== "none"
+              ? resolveFuel(pool.fuelId, params.fuelOverrides)
+              : null;
           const label = poolFuel
             ? `${index + 1}. ${getFuelName(poolFuel)}`
             : `${index + 1}. ${t("oscPoolNone")}`;
@@ -342,27 +400,90 @@ export default function OscillationPoolField({
               </div>
 
               <div className="space-y-1">
-                <label
-                  htmlFor="osc-pool-per-min"
-                  className="text-sm text-endfield-text"
-                >
-                  {t("oscPoolPerMinLimit")}
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="osc-pool-per-min"
+                    className="text-sm text-endfield-text"
+                  >
+                    {t("oscPoolPerMinLimit")}
+                  </label>
+                  <span className="inline-flex shrink-0 items-center gap-2 text-xs text-endfield-text-light">
+                    <span>{t("oscPoolLockFeed")}</span>
+                    <Toggle
+                      checked={active.lockFeedRate === true}
+                      disabled={!enabled || !(Number(active.maxPerMin) > 0)}
+                      onChange={toggleLockFeed}
+                      ariaLabel={t("oscPoolLockFeed")}
+                    />
+                  </span>
+                </div>
                 <input
                   id="osc-pool-per-min"
                   type="number"
                   min={0}
-                  step={0.01}
+                  step={active.lockFeedRate === true ? 0.1 : 0.01}
                   value={maxPerMin > 0 ? maxPerMin : ""}
                   onChange={(e) => {
                     const rate = Number(e.target.value);
                     updateActive({
                       maxPerMin:
-                        Number.isFinite(rate) && rate > 0 ? rate : undefined,
+                        Number.isFinite(rate) && rate > 0
+                          ? active.lockFeedRate === true
+                            ? toFeedTenths(rate) / 10
+                            : rate
+                          : undefined,
                     });
                   }}
                   className={INPUT_CLASS}
                 />
+                {intentFeedback && !calculating ? (
+                  <output
+                    className={`block space-y-1 border-l-2 px-2 py-1 text-xs ${INTENT_STATUS[intentFeedback.kind].style}`}
+                    aria-live="polite"
+                  >
+                    <strong className="font-bold">
+                      {t(INTENT_STATUS[intentFeedback.kind].label)}
+                    </strong>
+                    <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-endfield-text/70">
+                      {intentFeedback.changedFeed ? (
+                        <span>
+                          {t("oscPoolFeedChange", {
+                            from: fmt(intentFeedback.requestedRate),
+                            to: fmt(intentFeedback.actualRate),
+                          })}
+                        </span>
+                      ) : null}
+                      {intentFeedback.poolRatedW !== undefined ? (
+                        <span>
+                          {t("oscPoolRatedShort", {
+                            value: fmt(intentFeedback.poolRatedW),
+                          })}
+                        </span>
+                      ) : null}
+                      {intentFeedback.poolAverageW !== undefined ? (
+                        <span>
+                          {t("oscPoolMeanShort", {
+                            value: fmt(intentFeedback.poolAverageW),
+                          })}
+                        </span>
+                      ) : null}
+                      {intentFeedback.waste !== undefined ? (
+                        <span>
+                          {t("oscPoolWasteShort", {
+                            value: fmt(intentFeedback.waste),
+                          })}
+                        </span>
+                      ) : null}
+                      {intentFeedback.minBatteryPercent !== undefined ? (
+                        <span>
+                          {t("minBatteryShort")}:{" "}
+                          {intentFeedback.minBatteryPercent.toFixed(1)}%
+                        </span>
+                      ) : null}
+                    </div>
+                  </output>
+                ) : null}
+
                 {rated ? (
                   <div className="space-y-0.5 text-xs text-endfield-text/70">
                     {!rated.feasible && (
@@ -378,7 +499,7 @@ export default function OscillationPoolField({
                         {(
                           rated.bands.generators *
                             (60 / Math.max(fuel?.burnTime ?? 1, 1e-9)) +
-                          rated.remainderPerMin
+                          rated.remainderActualPerMin
                         ).toFixed(2)}
                         {t("itemPerMin")}
                       </span>
@@ -389,26 +510,34 @@ export default function OscillationPoolField({
                         {fmt(rated.deviceCost)} / {deviceLimit}
                       </span>
                     </div>
-                    {feed.residentCount > 0 && (
-                      <p className="text-endfield-text/60">
-                        {t(
-                          feed.needsOscillation
-                            ? "oscPoolFeedSplit"
-                            : "oscPoolFeedBandOnly",
-                          {
-                            count: feed.residentCount,
-                            rate: fmt(feed.fullSpeedPerMin, 2),
-                            remainder: fmt(feed.remainderPerMin, 2),
-                          },
-                        )}
-                      </p>
-                    )}
-                    {rated.bands.generators > 0 ? (
-                      <p className="text-endfield-text/60">
-                        {t("oscPoolBandBreakdown", {
-                          ports: rated.bands.ports,
-                          splitters: rated.bands.splitters,
-                          generators: rated.bands.generators,
+                    {feed.residentCount > 0 ? (
+                      <>
+                        <p className="text-endfield-text/60">
+                          {t(
+                            feed.needsOscillation
+                              ? "oscPoolFeedSplit"
+                              : "oscPoolFeedBandOnly",
+                            {
+                              count: feed.residentCount,
+                              rate: fmt(feed.fullSpeedPerMin, 2),
+                              remainder: fmt(feed.remainderPerMin, 2),
+                            },
+                          )}
+                        </p>
+                        <p className="text-endfield-text/60">
+                          {t("oscPoolBandBreakdown", {
+                            ports: rated.bands.ports,
+                            splitters: rated.bands.splitters,
+                            generators: rated.bands.generators,
+                          })}
+                        </p>
+                      </>
+                    ) : null}
+                    {rated.deviceCost > deviceLimit ? (
+                      <p className="text-endfield-yellow">
+                        {t("oscPoolDeviceBudgetExceeded", {
+                          used: rated.deviceCost,
+                          limit: deviceLimit,
                         })}
                       </p>
                     ) : null}

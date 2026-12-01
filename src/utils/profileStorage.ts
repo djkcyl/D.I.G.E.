@@ -1,6 +1,6 @@
-import type { CalcParams } from "../types/calc";
 import type { PowerGridProfile, ProfilesStorageState } from "../types/profile";
 import { DEFAULT_PARAMS } from "./defaultParams";
+import { normalizeProfileParams as normalizeParams } from "./profileParams";
 
 export const PROFILES_STORAGE_KEY = "dige_grid_profiles_v1";
 export const PROFILES_STORAGE_VERSION = 1;
@@ -48,12 +48,6 @@ function createDefaultState(): ProfilesStorageState {
   };
 }
 
-function normalizeParams(raw: unknown): CalcParams {
-  const base =
-    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  return { ...DEFAULT_PARAMS, ...base } as CalcParams;
-}
-
 /** 旧版预设名「地区 - 功率」→ 仅地区 */
 const LEGACY_PRESET_NAMES: Record<string, string> = {
   "四号谷地 - 5800W": "四号谷地",
@@ -81,12 +75,19 @@ function normalizeProfile(raw: unknown): PowerGridProfile | null {
       ? o.updatedAt
       : createdAt;
   return {
+    ...o,
     id,
     name: name.slice(0, 32),
     createdAt,
     updatedAt,
     params: normalizeParams(o.params),
   };
+}
+
+function normalizeStorageVersion(raw: unknown): number {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1
+    ? raw
+    : PROFILES_STORAGE_VERSION;
 }
 
 export function loadProfilesStorage(): ProfilesStorageState {
@@ -113,7 +114,8 @@ export function loadProfilesStorage(): ProfilesStorageState {
     }
 
     const state: ProfilesStorageState = {
-      version: PROFILES_STORAGE_VERSION,
+      ...root,
+      version: normalizeStorageVersion(root.version),
       activeProfileId,
       profiles,
     };
@@ -129,7 +131,8 @@ export function saveProfilesStorage(state: ProfilesStorageState): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
     const payload: ProfilesStorageState = {
-      version: PROFILES_STORAGE_VERSION,
+      ...state,
+      version: normalizeStorageVersion(state.version),
       activeProfileId: state.activeProfileId,
       profiles: state.profiles.map((p) => ({
         ...p,

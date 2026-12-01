@@ -42,7 +42,7 @@ export const GAME_CONFIG = {
     portItemsPerMinute: 30,
   },
 
-  /** 设备容量口径：整个方案合计可用 48 格 */
+  /** 特定分支的规划预算默认值，不代表地图共享的设备压力上限。 */
   device: {
     budget: 48,
     cost: {
@@ -71,3 +71,5 @@ export const GAME_CONFIG = {
     poolRateMax: 1023,
   },
 } as const;
+
+export type GameConfig = typeof GAME_CONFIG;

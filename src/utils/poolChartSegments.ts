@@ -65,8 +65,9 @@ export function poolWattAt(
 ): number {
   if (!segments || segments.length === 0) return 0;
   return segments.reduce((sum, seg) => {
-    const on =
-      seg.cycle > 0 && seconds % seg.cycle < seg.onDuration ? seg.pulseWatt : 0;
+    const position =
+      seg.cycle > 0 ? ((seconds % seg.cycle) + seg.cycle) % seg.cycle : 0;
+    const on = position < seg.onDuration ? seg.pulseWatt : 0;
     return sum + seg.constant + on;
   }, 0);
 }

@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useI18n } from "../../../i18n";
-import type { CalcParams } from "../../../types/calc";
+import type { CalcParams, SolutionResult } from "../../../types/calc";
 import type { InputSource } from "../../../utils/constants";
 import {
   DEFAULT_INPUT_SOURCE_ID,
@@ -24,6 +24,9 @@ const clampNumber = (value: unknown, min: number, max: number): number => {
 
 export interface SidebarProps {
   params: CalcParams;
+  solution?: SolutionResult;
+  calculating?: boolean;
+  onLockFeedChange?: (params: CalcParams) => void;
   setParams: React.Dispatch<React.SetStateAction<CalcParams>>;
   collapsed: boolean;
   onClose: () => void;
@@ -35,6 +38,9 @@ export interface SidebarProps {
 }
 export default function Sidebar({
   params,
+  solution,
+  calculating = false,
+  onLockFeedChange,
   setParams,
   collapsed,
   onClose,
@@ -164,6 +170,9 @@ export default function Sidebar({
 
           <OscillationPoolField
             params={params}
+            solution={solution}
+            calculating={calculating}
+            onLockFeedChange={onLockFeedChange}
             onChange={handleChange}
             locale={locale}
           />

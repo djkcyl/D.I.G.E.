@@ -16,6 +16,7 @@
 
 import { GAME_CONFIG } from "../config/game";
 import type { Fuel } from "./constants";
+import { splitPoolFeedForFuel } from "./poolFeedSplit";
 
 /** 母带满速：仓库/封装机模型里震荡枚举使用的基准（个/分钟） */
 export const BELT_ITEMS_PER_MINUTE = GAME_CONFIG.grid.portItemsPerMinute;
@@ -53,11 +54,15 @@ export function storagePortsFor(split3: number): number {
 /** 整方案默认可用的震荡系统设备容量 */
 export const DEFAULT_DEVICE_LIMIT = GAME_CONFIG.device.budget;
 
+/**
+ * 规范化热能池设备上限：
+ * - 0 / 负数 / 空值 / NaN → 按默认值 DEFAULT_DEVICE_LIMIT（48）处理，避免池被静默判成放不下；
+ * - 其余取整后限制在 1..DEFAULT_DEVICE_LIMIT。
+ */
 export function normalizeDeviceLimit(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0
-    ? Math.min(DEFAULT_DEVICE_LIMIT, Math.floor(n))
-    : DEFAULT_DEVICE_LIMIT;
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_DEVICE_LIMIT;
+  return Math.min(DEFAULT_DEVICE_LIMIT, Math.max(1, n));
 }
 
 /** 单台满速耗料（个/分钟）：40s 电池 = 1.5 */
@@ -232,7 +237,7 @@ export function singleBranchRange(
     beltPerMinute?: number;
   } = {},
 ): SingleBranchRange {
-  const deviceLimit = options.deviceLimit ?? DEFAULT_DEVICE_LIMIT;
+  const deviceLimit = normalizeDeviceLimit(options.deviceLimit);
   const lossTolerance = options.lossTolerance ?? DEFAULT_LOSS_TOLERANCE;
   const beltPerMinute = options.beltPerMinute ?? BELT_ITEMS_PER_MINUTE;
 
@@ -292,6 +297,15 @@ export function singleBranchRange(
   };
 }
 
+/** 瓦数 → 投料速率（个/分钟） */ export function wattToPerMinute(
+  fuel: Fuel,
+  watt: number,
+): number {
+  const perItemWh = (fuel.power * fuel.burnTime) / 60; // 每个电池折算的 W·分
+  if (!(perItemWh > 0)) return 0;
+  return watt / perItemWh;
+}
+
 /** 投料速率（个/分钟）→ 瓦数 */
 export function perMinuteToWatt(fuel: Fuel, perMinute: number): number {
   return (fuel.power * fuel.burnTime * perMinute) / 60;
@@ -323,7 +337,7 @@ export function matchDenominator(
   const range = singleBranchRange(fuel, options);
   const beltPerMinute = options.beltPerMinute ?? BELT_ITEMS_PER_MINUTE;
   const mode = options.mode ?? "nearest";
-  const costLimit = options.deviceLimit ?? DEFAULT_DEVICE_LIMIT;
+  const costLimit = normalizeDeviceLimit(options.deviceLimit);
 
   let best: DenominatorMatch | null = null;
   for (let d = 1; d <= range.deviceMaxDenominator; d += 1) {
@@ -393,14 +407,16 @@ export function bandPlanFor(
 }
 
 export interface PoolRatePower {
-  /** 完整池配置是否满足设备预算 */
+  /** 单池预算与余量档位均可实际成立，不能只看满速带预算 */
   feasible: boolean;
   /** 总功率：满速带 + 余量震荡 */
   watt: number;
   /** 满速带明细 */
   bands: PoolBandPlan;
-  /** 余量投料（个/分） */
+  /** 余量投料申请量（个/分）= maxPerMin − 满速带用量 */
   remainderPerMin: number;
+  /** 余量实际投料（个/分）= 带速 / remainderDenominator；向下取档，恒 ≤ remainderPerMin；无档位时为 0 */
+  remainderActualPerMin: number;
   /** 余量吸附后的震荡功率 */
   remainderWatt: number;
   /** 余量吸附到的分母；null = 没有可用震荡档位 */
@@ -429,47 +445,56 @@ export function poolPowerForRate(
     beltPerMinute?: number;
   } = {},
 ): PoolRatePower {
-  const fullRate = Math.max(fullSpeedPerMinute(fuel), 1e-9);
-  const limit = Number.isFinite(maxPerMin) ? Math.max(0, maxPerMin) : 0;
-  const deviceLimit = Math.max(0, options.deviceLimit ?? DEFAULT_DEVICE_LIMIT);
-  const generators = Math.floor(limit / fullRate + 1e-9);
-  const requestedRemainder = Math.max(0, limit - generators * fullRate);
+  // 整数十分位口径（与 poolFeedSplit 一致）：拆成多条满速常驻 + 零头，
+  // 避免 limit / fullRate 的浮点 floor 在 0.1 步进上抖动（例如 1.5/1.5 落到 0.9999…）。
+  const split = splitPoolFeedForFuel(fuel, maxPerMin);
+  const limit = split.ratePerMin;
+  const generators = split.residentCount;
+  const remainderPerMin = split.remainderPerMin;
   const bands = bandPlanFor(fuel, generators);
+  const deviceLimit = normalizeDeviceLimit(options.deviceLimit);
+  const remainingDeviceLimit = deviceLimit - bands.deviceCost;
 
-  let remainderPerMin = 0;
   let remainderWatt = 0;
   let remainderDenominator: number | null = null;
   let remainderDeviceCost = 0;
-  if (requestedRemainder > 1e-9 && bands.deviceCost <= deviceLimit) {
-    const wished = perMinuteToWatt(fuel, requestedRemainder);
+  let remainderActualPerMin = 0;
+  if (remainderPerMin > 1e-9 && remainingDeviceLimit > 0) {
+    const wished = perMinuteToWatt(fuel, remainderPerMin);
+    // 第 1 步：零头向下取档，保证实际投料 belt/D ≤ 申请的零头（即总投料 ≤ maxPerMin）。
+    // 申请量低于最低可用档时 matched 为 null，零头整体不放（不再向上凑档超额投料）。
+    // 先扣满速带预算，避免剩余 0 经 normalizeDeviceLimit 恢复为 48。
     const matched = matchDenominator(fuel, wished, {
       ...options,
-      deviceLimit: deviceLimit - bands.deviceCost,
+      deviceLimit: remainingDeviceLimit,
       mode: "down",
     });
     if (matched) {
-      remainderPerMin = Math.min(
-        fullRate,
-        branchItemsPerMinute(matched.denominator, options.beltPerMinute),
-      );
-      remainderWatt = matched.watt;
-      remainderDenominator = matched.denominator;
-      remainderDeviceCost =
-        deviceCostOfDenominator(matched.denominator)?.total ?? 0;
+      const cost = deviceCostOfDenominator(matched.denominator)?.total ?? 0;
+      if (cost <= remainingDeviceLimit) {
+        remainderWatt = matched.watt;
+        remainderDenominator = matched.denominator;
+        remainderDeviceCost = cost;
+        remainderActualPerMin =
+          (options.beltPerMinute ?? BELT_ITEMS_PER_MINUTE) /
+          matched.denominator;
+      }
     }
   }
 
+  const deviceCost = bands.deviceCost + remainderDeviceCost;
   return {
     feasible:
-      bands.deviceCost <= deviceLimit &&
-      (requestedRemainder <= 1e-9 || remainderDenominator !== null),
+      deviceCost <= deviceLimit &&
+      (remainderPerMin <= 1e-9 || remainderDenominator !== null),
     watt: bands.watt + remainderWatt,
     bands,
     remainderPerMin,
+    remainderActualPerMin,
     remainderWatt,
     remainderDenominator,
     remainderDeviceCost,
-    deviceCost: bands.deviceCost + remainderDeviceCost,
+    deviceCost,
     maxPerMin: limit,
   };
 }
